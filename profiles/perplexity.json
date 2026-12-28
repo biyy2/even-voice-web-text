@@ -1,0 +1,52 @@
+{
+  "name": "perplexity",
+  "displayName": "Perplexity",
+  "urlPatterns": [
+    "*://www.perplexity.ai/*",
+    "*://perplexity.ai/*",
+    "*://www.perplexity.ai",
+    "*://perplexity.ai"
+  ],
+  "frame": null,
+  "shadow": true,
+  "input": [
+    "#ask-input[contenteditable=\"true\"]",
+    "div[contenteditable=\"true\"][role=\"textbox\"]",
+    "[contenteditable=\"true\"]",
+    "textarea:not([disabled]):not([readonly])"
+  ],
+  "submit": [
+    "button[aria-label=\"Submit\"]",
+    "button[aria-label*=\"Submit\" i]",
+    "button[aria-label*=\"Send\" i]",
+    "button[aria-label*=\"제출\"]",
+    "button[aria-label*=\"보내기\"]",
+    "button[aria-label*=\"전송\"]",
+    "button[data-testid=\"submit-button\"]",
+    "button[type=\"submit\"]"
+  ],
+  "submitKey": "Enter",
+  "newChat": "a[href=\"/\"], button[aria-label*=\"New Thread\" i], button[aria-label*=\"새 스레드\"]",
+  "response": [
+    ".prose",
+    "[class*=\"prose\"]"
+  ],
+  "streamingIndicator": [
+    "button[aria-label*=\"Stop generating\" i]",
+    "button[aria-label*=\"Stop\" i]",
+    "button[aria-label*=\"중지\"]",
+    "button[aria-label*=\"중단\"]",
+    "button[data-testid*=\"stop\" i]",
+    "[aria-busy=\"true\"]"
+  ],
+  "ignore": [
+    "button",
+    "svg",
+    "[data-testid*=\"copy\" i]",
+    "[aria-hidden=\"true\"]",
+    ".sr-only"
+  ],
+  "quietMs": 1500,
+  "timeoutMs": 120000,
+  "auth": []
+}

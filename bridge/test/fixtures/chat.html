@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Fixture Chat</title>
+  </head>
+  <body>
+    <main>
+      <div id="log" role="log" aria-live="polite"></div>
+      <form id="chat-form">
+        <textarea id="prompt-input" placeholder="Ask something..."></textarea>
+        <button id="send-btn" type="submit">Send</button>
+      </form>
+      <button id="stop-btn" type="button" style="display:none">Stop generating</button>
+    </main>
+    <script>
+      const log = document.getElementById('log');
+      const form = document.getElementById('chat-form');
+      const input = document.getElementById('prompt-input');
+      const stopBtn = document.getElementById('stop-btn');
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const q = input.value.trim();
+        if (!q) return;
+        input.value = '';
+        const userDiv = document.createElement('div');
+        userDiv.className = 'user-msg';
+        userDiv.textContent = q;
+        log.appendChild(userDiv);
+
+        const botDiv = document.createElement('div');
+        botDiv.setAttribute('data-message-author-role', 'assistant');
+        botDiv.textContent = '## Draft answer **loading**';
+        log.appendChild(botDiv);
+        stopBtn.style.display = 'inline-block';
+
+        setTimeout(() => {
+          botDiv.innerHTML =
+            '## Summary<br>' +
+            '**Bold reply** to: ' + q + ' [1]<br>' +
+            '* First point 【2】<br>' +
+            'Copy<br>' +
+            'Internal Sources 3';
+          stopBtn.style.display = 'none';
+        }, 350);
+      });
+    </script>
+  </body>
+</html>

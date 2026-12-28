@@ -1,0 +1,59 @@
+{
+  "name": "chatgpt",
+  "displayName": "ChatGPT",
+  "urlPatterns": [
+    "*://chatgpt.com/*",
+    "*://*.chatgpt.com/*",
+    "*://chat.openai.com/*"
+  ],
+  "frame": null,
+  "shadow": true,
+  "input": [
+    "textarea#mobile-composer-prompt",
+    "#prompt-textarea",
+    "textarea[data-id]",
+    "div[contenteditable=\"true\"][id=\"prompt-textarea\"]",
+    "textarea"
+  ],
+  "submit": [
+    "button[data-composer-submit]:not([data-stop-generating])",
+    "button[data-testid=\"send-button\"]",
+    "button[data-testid=\"fruitjuice-send-button\"]",
+    "button[aria-label*=\"메시지 보내기\"]",
+    "button[aria-label*=\"Send\" i]"
+  ],
+  "submitKey": "Enter",
+  "submitWaitMs": 1500,
+  "newChat": "a[data-testid=\"create-new-chat-button\"], nav a[href=\"/\"]",
+  "response": [
+    "[data-message-role=\"assistant\"] [data-assistant-markdown]",
+    "[data-assistant-markdown]",
+    "[data-message-role=\"assistant\"]",
+    "[data-message-author-role=\"assistant\"]",
+    "article [data-message-author-role=\"assistant\"] .markdown",
+    ".markdown.prose"
+  ],
+  "streamingIndicator": [
+    "button[data-testid=\"stop-button\"]",
+    "button[aria-label*=\"Stop generating\" i]",
+    "button[aria-label*=\"Stop streaming\" i]",
+    "button[aria-label*=\"Stop\" i]",
+    "button[aria-label*=\"생성 중단\"]",
+    "button[aria-label*=\"중단\"]",
+    "button[aria-label*=\"중지\"]",
+    "[data-assistant-markdown] [aria-busy=\"true\"]"
+  ],
+  "ignore": [
+    "button",
+    "svg",
+    "[data-testid*=\"copy\" i]",
+    "[data-assistant-message-actions]",
+    "[data-message-attribution]",
+    ".sr-only"
+  ],
+  "quietMs": 1500,
+  "timeoutMs": 120000,
+  "auth": [
+    "button[data-testid=\"login-button\"]"
+  ]
+}

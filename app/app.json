@@ -1,0 +1,32 @@
+{
+  "package_id": "com.biyy2.evenvoicewebtext",
+  "edition": "202601",
+  "name": "Voice Web Text",
+  "version": "0.2.0",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "network",
+      "desc": "Connects to the user's own PC bridge over the local network or Tailscale.",
+      "whitelist": []
+    },
+    {
+      "name": "g2-microphone",
+      "desc": "Records the user's spoken question from the glasses microphone."
+    },
+    {
+      "name": "phone-microphone",
+      "desc": "Optional fallback recording from the phone microphone."
+    },
+    {
+      "name": "camera",
+      "desc": "Scans the bridge pairing QR code shown on the PC."
+    },
+    {
+      "name": "album",
+      "desc": "Reads a saved pairing QR code image."
+    }
+  ],
+  "supported_languages": ["en", "ko"]
+}

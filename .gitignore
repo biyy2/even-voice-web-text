@@ -1,0 +1,32 @@
+# Environment / secrets
+.env
+.env.*
+!.env.example
+.pairing-token
+stt-secrets.json
+*.local.json
+app/app.local.json
+
+# Runtime / browser / user data
+browser-profile*
+data/
+bridge/data/
+logs/
+*.log
+profiles/custom/*
+!profiles/custom/.gitkeep
+
+# Build / dependencies / caches
+node_modules/
+dist/
+.test-dist/
+.npm-cache/
+*.ehpk
+*.tsbuildinfo
+
+# OS / editor
+.DS_Store
+Thumbs.db
+
+# Local spec (contains internal implementer notes)
+SPEC.md

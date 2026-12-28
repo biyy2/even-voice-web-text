@@ -1,0 +1,25 @@
+{
+  "name": "even-voice-web-text-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/src/index.js",
+    "test": "tsc -p tsconfig.json && node --test dist/test/unit.test.js dist/test/stt-providers.test.js dist/test/custom-profiles.test.js dist/test/claude-dom-hook.test.js dist/test/integration.test.js"
+  },
+  "dependencies": {
+    "patchright": "^1.66.1",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/qrcode": "^1.5.5",
+    "typescript": "^5.8.2"
+  },
+  "overrides": {
+    "string-width": "4.2.2"
+  }
+}

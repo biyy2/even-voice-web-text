@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Fixture Streaming Claude</title>
+    <style>
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0px, 0px, 0px, 0px);
+        white-space: nowrap;
+        border-width: 0;
+      }
+      [data-testid="assistant-message"],
+      .standard-markdown,
+      [data-testid="TurnStatus"] {
+        display: block;
+      }
+      button {
+        display: inline-block;
+        width: 90px;
+        height: 32px;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="chat">
+      <div id="messages"></div>
+      <form id="chat-form">
+        <fieldset>
+          <textarea id="prompt-input" placeholder="Ask Claude..."></textarea>
+          <button id="send-btn" type="submit" aria-label="Send Message">Send</button>
+        </fieldset>
+      </form>
+      <button id="stop-btn" type="button" aria-label="Stop response" style="display:none">Stop</button>
+    </main>
+    <div data-testid="response-status-announcer" role="status" aria-live="polite" class="sr-only"></div>
+    <script>
+      const messages = document.getElementById('messages');
+      const form = document.getElementById('chat-form');
+      const input = document.getElementById('prompt-input');
+      const stopBtn = document.getElementById('stop-btn');
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const q = input.value.trim();
+        if (!q) return;
+        input.value = '';
+
+        const userDiv = document.createElement('div');
+        userDiv.setAttribute('data-testid', 'user-message');
+        userDiv.textContent = q;
+        messages.appendChild(userDiv);
+
+        const turn = document.createElement('div');
+        turn.setAttribute('data-testid', 'assistant-message');
+        turn.setAttribute('data-is-streaming', 'true');
+        turn.innerHTML =
+          '<h3 class="sr-only">Claude 응답: ' + q + '</h3>' +
+          '<div data-testid="TurnStatus" data-state="streaming">' +
+          '<span>답변 준비 중.</span>' +
+          '<span class="sr-only" role="status" aria-live="polite"></span>' +
+          '</div>' +
+          '<div class="standard-markdown"></div>';
+        messages.appendChild(turn);
+        stopBtn.style.display = 'inline-block';
+
+        const md = turn.querySelector('.standard-markdown');
+        const statusEl = turn.querySelector('[data-testid="TurnStatus"]');
+
+        // Stage 1: partial chunk while still streaming
+        setTimeout(() => {
+          md.innerHTML = '<p>Chunk one for ' + q + '.</p>';
+        }, 400);
+
+        // Stage 2: grown partial chunk while still streaming
+        setTimeout(() => {
+          md.innerHTML = '<p>Chunk one for ' + q + '. Chunk two arrives.</p>';
+        }, 900);
+
+        // Stage 3: final chunk + complete
+        setTimeout(() => {
+          md.innerHTML = '<p>Chunk one for ' + q + '. Chunk two arrives. Final word.</p>';
+          turn.setAttribute('data-is-streaming', 'false');
+          if (statusEl) statusEl.setAttribute('data-state', 'done');
+          stopBtn.style.display = 'none';
+        }, 1400);
+      });
+    </script>
+  </body>
+</html>

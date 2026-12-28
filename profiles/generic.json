@@ -1,0 +1,47 @@
+{
+  "name": "generic",
+  "displayName": "Generic (Auto-Hook)",
+  "urlPatterns": [],
+  "frame": null,
+  "shadow": true,
+  "input": [
+    "textarea:not([disabled]):not([readonly])",
+    "[contenteditable=\"true\"]",
+    "form input[type=\"text\"]:not([disabled]):not([readonly])",
+    "input[type=\"search\"]:not([disabled]):not([readonly])"
+  ],
+  "submit": [
+    "button[type=\"submit\"]",
+    "button[aria-label*=\"Send\" i]",
+    "button[aria-label*=\"Submit\" i]",
+    "button[title*=\"Send\" i]",
+    "button[data-testid*=\"send\" i]"
+  ],
+  "submitKey": "Enter",
+  "newChat": null,
+  "response": [
+    "[aria-live=\"polite\"]",
+    "[aria-live=\"assertive\"]",
+    "main article",
+    "[role=\"log\"]",
+    "main"
+  ],
+  "streamingIndicator": [
+    "button[aria-label*=\"Stop\" i]",
+    "button[data-testid*=\"stop\" i]",
+    "[aria-busy=\"true\"]"
+  ],
+  "ignore": [
+    "button",
+    "nav",
+    "header",
+    "footer",
+    "svg",
+    "script",
+    "style",
+    "[aria-hidden=\"true\"]"
+  ],
+  "quietMs": 1500,
+  "timeoutMs": 120000,
+  "auth": []
+}

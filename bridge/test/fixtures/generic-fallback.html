@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Generic Fallback Fixture</title>
+    <style>
+      aside {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 40px;
+        height: 40px;
+      }
+      [role="progressbar"] {
+        display: block;
+        width: 16px;
+        height: 16px;
+      }
+      [role="status"] {
+        display: block;
+        min-height: 16px;
+      }
+    </style>
+  </head>
+  <body>
+    <aside aria-label="Sidebar">
+      <div id="sidebar-progress" role="progressbar"></div>
+    </aside>
+    <main>
+      <div id="log" role="log" aria-live="polite">
+        <div class="earlier-reply">Earlier fallback answer.</div>
+      </div>
+      <form id="prompt-form">
+        <textarea id="prompt-input" placeholder="Ask something..."></textarea>
+        <button id="send-btn" type="submit">Send</button>
+      </form>
+    </main>
+    <script>
+      const log = document.getElementById('log');
+      const form = document.getElementById('prompt-form');
+      const input = document.getElementById('prompt-input');
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const prompt = (input.value || '').trim();
+        if (!prompt) return;
+        input.value = '';
+
+        const userEl = document.createElement('div');
+        userEl.className = 'user-msg';
+        userEl.textContent = prompt;
+        log.appendChild(userEl);
+
+        const waitWrap = document.createElement('div');
+        waitWrap.className = 'pending-turn';
+        const statusEl = document.createElement('div');
+        statusEl.setAttribute('role', 'status');
+        statusEl.textContent = '•••Consulting external index 991';
+        const progEl = document.createElement('div');
+        progEl.setAttribute('role', 'progressbar');
+        waitWrap.appendChild(statusEl);
+        waitWrap.appendChild(progEl);
+        log.appendChild(waitWrap);
+
+        // Longer than generic fallbackQuietMs (3000ms) with ONLY structural progress UI.
+        setTimeout(() => {
+          waitWrap.innerHTML =
+            '<p>Generic fallback final answer.</p>' +
+            '<table>' +
+              '<thead><tr><th>Item</th><th>Note</th><th>Count</th></tr></thead>' +
+              '<tbody>' +
+                '<tr><td><p>Alpha</p><div>Batch</div></td><td>Ready</td><td>5</td></tr>' +
+                '<tr><td>Beta</td><td></td><td>9</td></tr>' +
+                '<tr><td></td><td></td><td></td></tr>' +
+              '</tbody>' +
+            '</table>';
+        }, 3400);
+      });
+    </script>
+  </body>
+</html>

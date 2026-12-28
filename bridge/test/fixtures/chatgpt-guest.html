@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>ChatGPT Guest Fixture</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        margin: 0;
+        padding: 16px;
+      }
+      ul#messages {
+        list-style: none;
+        padding: 0;
+        margin: 0 0 16px 0;
+      }
+      [data-message-actions] [role="status"] {
+        display: inline-block;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+      }
+      button {
+        min-width: 44px;
+        min-height: 36px;
+      }
+      textarea#mobile-composer-prompt {
+        width: 360px;
+        height: 36px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <ul id="messages"></ul>
+      <form id="composer">
+        <textarea id="mobile-composer-prompt" placeholder="ChatGPT에게 물어보세요"></textarea>
+        <span id="composer-action-slot">
+          <button type="button" data-start-dictation aria-label="받아쓰기 시작">Mic</button>
+        </span>
+      </form>
+    </main>
+
+    <script>
+      const messages = document.getElementById('messages');
+      const textarea = document.getElementById('mobile-composer-prompt');
+      const slot = document.getElementById('composer-action-slot');
+      const form = document.getElementById('composer');
+
+      let mountTimer = null;
+      let submitBtn = null;
+
+      function createAnnouncer() {
+        const span = document.createElement('span');
+        span.setAttribute('role', 'status');
+        span.setAttribute('aria-live', 'polite');
+        span.setAttribute('aria-atomic', 'true');
+        return span;
+      }
+
+      function handleSubmit(method) {
+        const prompt = (textarea.value || '').trim();
+        if (!prompt) return;
+        fetch('/chatgpt-guest-submit?method=' + encodeURIComponent(method), { method: 'POST' }).catch(() => {});
+        textarea.value = '';
+
+        const userLi = document.createElement('li');
+        userLi.setAttribute('data-message-role', 'user');
+        const userText = document.createElement('div');
+        userText.textContent = prompt;
+        const userActions = document.createElement('div');
+        userActions.setAttribute('data-message-actions', '');
+        userActions.setAttribute('role', 'group');
+        userActions.appendChild(createAnnouncer());
+        userLi.appendChild(userText);
+        userLi.appendChild(userActions);
+        messages.appendChild(userLi);
+
+        if (submitBtn) {
+          submitBtn.setAttribute('data-stop-generating', '');
+          submitBtn.setAttribute('aria-label', '생성 중단하기');
+          submitBtn.textContent = 'Stop';
+        }
+
+        setTimeout(() => {
+          if (submitBtn) {
+            submitBtn.removeAttribute('data-stop-generating');
+            submitBtn.setAttribute('aria-label', '메시지 보내기');
+            submitBtn.style.display = 'none';
+          }
+
+          const assistantLi = document.createElement('li');
+          assistantLi.setAttribute('data-message-role', 'assistant');
+          const markdown = document.createElement('div');
+          markdown.setAttribute('data-assistant-markdown', '');
+          const p = document.createElement('p');
+          p.textContent = 'OK';
+          markdown.appendChild(p);
+          const assistantActions = document.createElement('div');
+          assistantActions.setAttribute('data-message-actions', '');
+          assistantActions.setAttribute('role', 'group');
+          assistantActions.appendChild(createAnnouncer());
+          assistantActions.appendChild(createAnnouncer());
+          assistantLi.appendChild(markdown);
+          assistantLi.appendChild(assistantActions);
+          messages.appendChild(assistantLi);
+        }, 250);
+      }
+
+      textarea.addEventListener('input', () => {
+        if (submitBtn || mountTimer || !textarea.value.trim()) return;
+        mountTimer = setTimeout(() => {
+          mountTimer = null;
+          if (!textarea.value.trim()) return;
+          slot.innerHTML = '';
+          submitBtn = document.createElement('button');
+          submitBtn.type = 'button';
+          submitBtn.setAttribute('data-composer-submit', '');
+          submitBtn.setAttribute('aria-label', '메시지 보내기');
+          submitBtn.textContent = 'Send';
+          submitBtn.addEventListener('click', () => {
+            if (submitBtn.hasAttribute('data-stop-generating')) return;
+            handleSubmit('button');
+          });
+          slot.appendChild(submitBtn);
+        }, 120);
+      });
+
+      textarea.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          handleSubmit('enter');
+        }
+      });
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+      });
+    </script>
+  </body>
+</html>

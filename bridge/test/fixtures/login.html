@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Fixture Login</title>
+  </head>
+  <body>
+    <main>
+      <h1>Sign in</h1>
+      <form id="login-form">
+        <label for="user-email">Email</label>
+        <input id="user-email" name="email" type="email" />
+        <label for="user-pass">Password</label>
+        <input id="user-pass" name="password" type="password" />
+        <label for="user-otp">One-time code</label>
+        <input id="user-otp" name="otp" type="text" autocomplete="one-time-code" inputmode="numeric" maxlength="6" />
+        <button id="login-submit" type="submit">Sign in</button>
+      </form>
+      <div id="result"></div>
+    </main>
+    <script>
+      document.getElementById('login-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const email = document.getElementById('user-email').value;
+        const pass = document.getElementById('user-pass').value;
+        const otp = document.getElementById('user-otp').value;
+        if (email && pass && otp === '123456') {
+          document.body.innerHTML = '<main><h1>Signed in</h1><div id="chat-ready" role="log">Welcome back!</div></main>';
+        } else {
+          document.getElementById('result').textContent = 'Invalid credentials';
+        }
+      });
+    </script>
+  </body>
+</html>

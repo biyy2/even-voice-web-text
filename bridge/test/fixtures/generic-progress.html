@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Generic Shadow Progress Fixture</title>
+  </head>
+  <body>
+    <div id="app">
+      <generic-chat-widget id="widget"></generic-chat-widget>
+      <form id="prompt-form">
+        <textarea id="prompt-input" placeholder="Ask something..."></textarea>
+        <button id="send-btn" type="submit">Send</button>
+      </form>
+    </div>
+
+    <script>
+      class GenericChatWidget extends HTMLElement {
+        constructor() {
+          super();
+          const root = this.attachShadow({ mode: 'open' });
+          const style = document.createElement('style');
+          style.textContent = '.shadow-only-style { color: #333; padding: 4px; }';
+          const main = document.createElement('main');
+          const feed = document.createElement('div');
+          feed.className = 'shadow-only-style';
+          const prevReply = document.createElement('div');
+          prevReply.textContent = 'Earlier generic answer that should be ignored.';
+          feed.appendChild(prevReply);
+          main.appendChild(feed);
+          root.appendChild(style);
+          root.appendChild(main);
+          this._feed = feed;
+        }
+
+        appendMessage(text) {
+          const el = document.createElement('div');
+          el.textContent = text;
+          this._feed.appendChild(el);
+          return el;
+        }
+      }
+      customElements.define('generic-chat-widget', GenericChatWidget);
+
+      const widget = document.getElementById('widget');
+      const form = document.getElementById('prompt-form');
+      const input = document.getElementById('prompt-input');
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const prompt = (input.value || '').trim();
+        if (!prompt) return;
+        input.value = '';
+        widget.appendMessage(prompt);
+        const botEl = widget.appendMessage('요청을 분석하고 있습니다...');
+
+        // Longer than generic profile quietMs (1500ms) with no streamingIndicator.
+        setTimeout(() => {
+          botEl.textContent = 'Shadow DOM final reply confirmed with details.';
+        }, 2000);
+      });
+    </script>
+  </body>
+</html>

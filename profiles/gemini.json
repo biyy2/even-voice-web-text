@@ -1,0 +1,50 @@
+{
+  "name": "gemini",
+  "displayName": "Gemini",
+  "urlPatterns": [
+    "*://gemini.google.com/*"
+  ],
+  "frame": null,
+  "shadow": true,
+  "input": [
+    ".ql-editor[contenteditable=\"true\"]",
+    "rich-textarea [contenteditable=\"true\"]",
+    "[contenteditable=\"true\"][role=\"textbox\"]"
+  ],
+  "submit": [
+    "gem-icon-button.send-button button",
+    ".send-button button",
+    "button[aria-label*=\"메시지 보내기\"]",
+    "button[aria-label*=\"Send message\" i]",
+    "button[aria-label*=\"Send\" i]",
+    "button.send-button"
+  ],
+  "submitKey": "Enter",
+  "newChat": "a[href=\"/app\"], button[aria-label*=\"New chat\" i]",
+  "response": [
+    ".model-response-text",
+    "message-content",
+    "model-response"
+  ],
+  "streamingIndicator": [
+    "gem-icon-button.stop button",
+    "button[aria-label*=\"중지\"]",
+    "button[aria-label*=\"Stop response\" i]",
+    "button[aria-label*=\"Stop\" i]",
+    "button.stop",
+    "mat-progress-bar"
+  ],
+  "ignore": [
+    "button",
+    "svg",
+    ".model-response-actions",
+    "message-actions",
+    ".model-response-label-announcer",
+    ".screen-reader-model-response-label",
+    ".cdk-visually-hidden",
+    ".sr-only"
+  ],
+  "quietMs": 1500,
+  "timeoutMs": 120000,
+  "auth": []
+}

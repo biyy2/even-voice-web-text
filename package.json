@@ -1,0 +1,20 @@
+{
+  "name": "even-voice-web-text",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Voice in on Even G2 glasses, local Whisper STT, any website via PC bridge browser, cleaned paginated text back on G2 HUD.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "install:all": "npm --prefix bridge install && npm --prefix app install",
+    "typecheck": "npm --prefix bridge run typecheck && npm --prefix app run typecheck",
+    "build": "npm --prefix bridge run build && npm --prefix app run build",
+    "test": "npm --prefix bridge test && npm --prefix app test",
+    "pack": "node scripts/pack.mjs",
+    "start": "npm --prefix bridge start",
+    "scan": "node scripts/secret-scan.mjs"
+  }
+}
