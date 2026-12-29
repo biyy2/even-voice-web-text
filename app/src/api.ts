@@ -1,11 +1,12 @@
 import { t } from './i18n/index.js';
+import { quietVoiceSttParam } from './shared.js';
 import type {
   CustomProfileSavePayload,
   ElementPickTarget,
   PickedElementResult,
 } from './shared.js';
 
-export type SttProvider = 'local' | 'gemini' | 'openai' | 'groq';
+export type SttProvider = 'local' | 'gemini' | 'openai' | 'groq' | 'elevenlabs' | 'clova';
 
 export interface KeepAliveStatus {
   intervalMin: number;
@@ -100,6 +101,7 @@ export interface BridgeStatus {
   sttAvailable?: boolean;
   sttDetail?: string;
   showSttTime?: boolean;
+  quietVoiceBoost?: boolean;
   lastSttDurationMs?: number | null;
   lastSttProvider?: SttProvider | null;
   keepSiteConnected?: boolean;
@@ -163,6 +165,7 @@ export interface PromptResult {
   authRequired: boolean;
   auth?: AuthStateResponse;
   sessionId?: string | null;
+  pendingConfirmation?: boolean;
   transcript: string;
   answer: string;
   pages: string[];
@@ -193,6 +196,7 @@ export interface HistoryItem {
   answer: string;
   pages: string[];
   sources: number | null;
+  hidden?: boolean;
 }
 
 export interface BridgeSettings {
@@ -209,26 +213,43 @@ export interface BridgeSettings {
   geminiSttModel?: string;
   openaiSttModel?: string;
   groqSttModel?: string;
+  elevenlabsSttModel?: string;
+  clovaSpeechInvokeUrl?: string;
+  clovaBoostings?: string;
   showSttTime?: boolean;
+  quietVoiceBoost?: boolean;
   historyLimit?: number;
   hasGeminiApiKey?: boolean;
   hasOpenaiApiKey?: boolean;
   hasGroqApiKey?: boolean;
+  hasElevenlabsApiKey?: boolean;
+  hasClovaSpeechSecretKey?: boolean;
+  hasClovaCsrClientId?: boolean;
+  hasClovaCsrClientSecret?: boolean;
 }
 
 export interface BridgeSettingsPatch extends Partial<BridgeSettings> {
   geminiApiKey?: string;
   openaiApiKey?: string;
   groqApiKey?: string;
+  elevenlabsApiKey?: string;
+  clovaSpeechSecretKey?: string;
+  clovaCsrClientId?: string;
+  clovaCsrClientSecret?: string;
   clearGeminiApiKey?: boolean;
   clearOpenaiApiKey?: boolean;
   clearGroqApiKey?: boolean;
+  clearElevenlabsApiKey?: boolean;
+  clearClovaSpeechSecretKey?: boolean;
+  clearClovaCsrClientId?: boolean;
+  clearClovaCsrClientSecret?: boolean;
 }
 
 export interface StatusEvent {
   phase: string;
   message: string;
   ts: string;
+  code?: string;
   activeSessionId?: string | null;
   sttDurationMs?: number | null;
   sttProvider?: SttProvider | null;
@@ -466,13 +487,27 @@ export class BridgeApiClient {
 
   voicePrompt(
     wav: ArrayBuffer,
-    opts: { lang?: string; mode?: string; profile?: string; sessionId?: string } = {},
+    opts: {
+      lang?: string;
+      mode?: string;
+      profile?: string;
+      sessionId?: string;
+      quietVoiceBoost?: boolean;
+      quietVoiceStt?: string;
+      confirm?: boolean;
+    } = {},
   ): Promise<PromptResult> {
     const qs = new URLSearchParams();
     if (opts.lang) qs.set('lang', opts.lang);
+    qs.set('boost', opts.quietVoiceBoost ? '1' : '0');
+    if (opts.quietVoiceBoost && opts.quietVoiceStt !== undefined) {
+      const boostStt = quietVoiceSttParam(opts.quietVoiceStt);
+      if (boostStt) qs.set('boostStt', boostStt);
+    }
     if (opts.mode) qs.set('mode', opts.mode);
     if (opts.profile) qs.set('profile', opts.profile);
     if (opts.sessionId) qs.set('sessionId', opts.sessionId);
+    if (opts.confirm) qs.set('confirm', '1');
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request(`/api/voice-prompt${suffix}`, {
       method: 'POST',
@@ -596,7 +631,7 @@ export class BridgeApiClient {
 
   getHistory(
     limit?: number,
-    opts?: { site?: string; sessionId?: string },
+    opts?: { site?: string; sessionId?: string; includeHidden?: boolean },
   ): Promise<{ items: HistoryItem[]; site?: string | null }> {
     const qs = new URLSearchParams();
     if (typeof limit === 'number' && Number.isFinite(limit)) {
@@ -608,12 +643,31 @@ export class BridgeApiClient {
     if (opts?.sessionId && opts.sessionId.trim()) {
       qs.set('sessionId', opts.sessionId.trim());
     }
+    if (opts?.includeHidden === false) {
+      qs.set('includeHidden', '0');
+    }
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request(`/api/history${suffix}`);
   }
 
+  setHistoryItemHidden(id: string, hidden: boolean): Promise<{ ok: boolean; item: HistoryItem }> {
+    const trimmed = id.trim();
+    if (!trimmed) {
+      return Promise.reject(new Error('History item id is required'));
+    }
+    return this.request(`/api/history/${encodeURIComponent(trimmed)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hidden }),
+    });
+  }
+
   deleteHistoryItem(id: string): Promise<{ ok: boolean; deletedId: string }> {
-    return this.request(`/api/history/${encodeURIComponent(id)}`, {
+    const trimmed = id.trim();
+    if (!trimmed) {
+      return Promise.reject(new Error('History item id is required'));
+    }
+    return this.request(`/api/history/${encodeURIComponent(trimmed)}`, {
       method: 'DELETE',
     });
   }

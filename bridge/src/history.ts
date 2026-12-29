@@ -11,6 +11,7 @@ export interface HistoryEntry {
   answer: string;
   pages: string[];
   sources: number | null;
+  hidden?: boolean;
 }
 
 export function normalizeSiteKey(url?: string | null): string {
@@ -76,6 +77,7 @@ export class HistoryStore {
           answer: raw.answer,
           pages: raw.pages.filter((p): p is string => typeof p === 'string'),
           sources: typeof raw.sources === 'number' && Number.isFinite(raw.sources) ? raw.sources : null,
+          ...(raw.hidden === true ? { hidden: true } : {}),
         });
         if (this.items.length >= this.maxEntries) break;
       }
@@ -96,12 +98,13 @@ export class HistoryStore {
   add(entry: Omit<HistoryEntry, 'id' | 'ts'>): HistoryEntry {
     const trimmedLabel =
       typeof entry.siteLabel === 'string' && entry.siteLabel.trim() ? entry.siteLabel.trim() : undefined;
-    const { siteLabel: _ignored, ...rest } = entry;
+    const { siteLabel: _ignored, hidden: rawHidden, ...rest } = entry;
     const full: HistoryEntry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       ts: new Date().toISOString(),
       ...rest,
       ...(trimmedLabel ? { siteLabel: trimmedLabel } : {}),
+      ...(rawHidden === true ? { hidden: true } : {}),
       url: typeof entry.url === 'string' ? entry.url : '',
       pages: [...entry.pages],
     };
@@ -113,16 +116,32 @@ export class HistoryStore {
     return { ...full, pages: [...full.pages] };
   }
 
-  list(limit = 20, siteUrl?: string | null): HistoryEntry[] {
+  list(limit = 20, siteUrl?: string | null, opts?: { includeHidden?: boolean }): HistoryEntry[] {
     const safeLimit = Math.min(this.maxEntries, Math.max(1, Math.trunc(Number.isFinite(limit) ? limit : 20)));
     const targetKey = normalizeSiteKey(siteUrl);
-    const filtered = targetKey
+    const includeHidden = opts?.includeHidden !== false;
+    const scoped = targetKey
       ? this.items.filter((item) => {
           const itemKey = normalizeSiteKey(item.url);
           return itemKey === targetKey || itemKey === '';
         })
       : this.items;
+    const filtered = includeHidden ? scoped : scoped.filter((item) => item.hidden !== true);
     return filtered.slice(0, safeLimit).map((item) => ({ ...item, pages: [...item.pages] }));
+  }
+
+  setHiddenById(id: string, hidden: boolean): HistoryEntry | null {
+    const target = (id ?? '').trim();
+    if (!target) return null;
+    const item = this.items.find((entry) => entry.id === target);
+    if (!item) return null;
+    if (hidden) {
+      item.hidden = true;
+    } else {
+      delete item.hidden;
+    }
+    this.save();
+    return { ...item, pages: [...item.pages] };
   }
 
   deleteById(id: string): boolean {

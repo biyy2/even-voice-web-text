@@ -770,6 +770,17 @@ button:disabled {
   gap: 6px;
 }
 
+.stt-legacy-details {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.stt-legacy-details summary {
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
 /* Session tabs (main Live Status & Fullscreen Mirror overlay) */
 .session-tabs {
   display: flex;
@@ -1112,5 +1123,143 @@ body.mirror-open {
 .btn-danger {
   background: var(--danger);
   color: #1a0707;
+}
+
+.history-folder.history-folder-hidden {
+  background: #10141a;
+  border-style: dashed;
+  border-color: #394452;
+}
+
+.history-folder.history-folder-hidden .history-item-text {
+  color: var(--muted);
+}
+
+.history-hidden-badge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(154, 167, 182, 0.16);
+  border: 1px solid #4a5768;
+  color: #c7d1dc;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  vertical-align: middle;
+}
+
+.history-restore-btn {
+  background: rgba(61, 220, 132, 0.14);
+  color: #8bf0b8;
+  border: 1px solid rgba(61, 220, 132, 0.35);
+}
+
+.history-delete-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(5, 8, 12, 0.72);
+}
+
+.history-delete-dialog[hidden] {
+  display: none;
+}
+
+.history-delete-dialog-card {
+  width: 100%;
+  max-width: 360px;
+  background: #141b23;
+  border: 1px solid #8a3a44;
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.history-delete-dialog-card h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text);
+}
+
+.history-delete-dialog-card p {
+  margin: 0;
+}
+
+.history-delete-dialog-preview {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #0c1014;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  max-height: 84px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.history-delete-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* Whisper mode / quiet voice boost */
+.quiet-voice-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #141b23;
+}
+
+.quiet-voice-hint {
+  margin: 0 0 0 22px;
+}
+
+.quiet-voice-warning {
+  margin: 0 0 0 22px;
+  color: #ecc94b;
+}
+
+/* Confirm before send mirror bar */
+.confirm-prompt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-top: 8px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: rgba(61, 220, 132, 0.1);
+}
+
+.confirm-prompt-bar[hidden] {
+  display: none;
+}
+
+.confirm-prompt-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.confirm-prompt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 

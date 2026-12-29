@@ -90,6 +90,7 @@ const EVWT_USER_MSG_SELECTOR = [
   '.user-msg',
   '.user-message',
   '.human-message',
+  '[class*="userMessage" i]',
 ].join(', ');
 
 const EVWT_ASSISTANT_MSG_SELECTOR = [
@@ -294,8 +295,106 @@ function evwtIsStopControl(el) {
   return false;
 }
 
-function evwtFindBotScope(el, ignoreSelectors, useShadow) {
+function evwtCollectAllDomElements(root, useShadow, outSet) {
+  if (!root || !outSet || typeof root.querySelectorAll !== 'function') return;
+  let all = [];
+  try { all = root.querySelectorAll('*'); } catch (_) {}
+  for (const el of all) {
+    outSet.add(el);
+    if (useShadow && el.shadowRoot) {
+      evwtCollectAllDomElements(el.shadowRoot, useShadow, outSet);
+    }
+  }
+}
+
+function evwtCaptureLocationChain(el, maxLevels) {
+  const limit = typeof maxLevels === 'number' && maxLevels > 0 ? maxLevels : 8;
+  const chain = [];
+  let cur = el;
+  for (let i = 0; i < limit && cur && cur.nodeType === 1; i += 1) {
+    const tag = (cur.tagName || '').toUpperCase();
+    if (tag === 'BODY' || tag === 'HTML') break;
+    const parent = evwtParentCrossingShadow(cur);
+    chain.push({
+      node: cur,
+      parent,
+      prevSib: cur.previousElementSibling || null,
+    });
+    cur = parent;
+  }
+  return chain;
+}
+
+function evwtIsThreadOrPageBoundary(el, existingDomEls, allowNewAriaLive) {
+  if (!el || el.nodeType !== 1) return true;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'NAV' || tag === 'HEADER' || tag === 'ASIDE') {
+    return true;
+  }
+  const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+  if (role === 'main' || role === 'log' || role === 'feed') return true;
+  if (typeof el.hasAttribute === 'function' && el.hasAttribute('aria-live')) {
+    if (!(allowNewAriaLive && existingDomEls && !existingDomEls.has(el))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function evwtContainsVisibleInputBox(el, useShadow) {
+  if (!el || el.nodeType !== 1) return false;
+  const inputs = evwtQueryAllDeep(el, 'textarea, [contenteditable="true"], [contenteditable=""]', useShadow);
+  return inputs.some(evwtIsVisible);
+}
+
+function evwtContainsOtherReply(container, activeEl, otherReplyEls) {
+  if (!container || !Array.isArray(otherReplyEls) || otherReplyEls.length === 0) return false;
+  for (const other of otherReplyEls) {
+    if (!other || other === activeEl) continue;
+    if (other.isConnected === false) continue;
+    if (!evwtIsVisible(other)) continue;
+    if (activeEl && (evwtIsInsideNode(other, activeEl) || evwtIsInsideNode(activeEl, other))) continue;
+    if (evwtIsInsideNode(other, container)) return true;
+  }
+  return false;
+}
+
+function evwtIsOtherReplyOrContains(node, activeEl, otherReplyEls) {
+  if (!node || !Array.isArray(otherReplyEls) || otherReplyEls.length === 0) return false;
+  for (const other of otherReplyEls) {
+    if (!other || other === activeEl) continue;
+    if (other.isConnected === false) continue;
+    if (!evwtIsVisible(other)) continue;
+    if (activeEl && (evwtIsInsideNode(other, activeEl) || evwtIsInsideNode(activeEl, other))) continue;
+    if (other === node || evwtIsInsideNode(other, node)) return true;
+  }
+  return false;
+}
+
+function evwtHasCompletionMoved(el, baselineCompletionChain, stopAtNode) {
+  if (!el || !baselineCompletionChain || typeof baselineCompletionChain.get !== 'function') return false;
+  const saved = baselineCompletionChain.get(el);
+  if (!Array.isArray(saved) || saved.length === 0) return false;
+  let cur = el;
+  for (let i = 0; i < saved.length; i += 1) {
+    if (!cur || cur.nodeType !== 1) return true;
+    if (stopAtNode && cur === stopAtNode) break;
+    const entry = saved[i];
+    if (cur !== entry.node) return true;
+    const parent = evwtParentCrossingShadow(cur);
+    if (parent !== entry.parent) return true;
+    if ((cur.previousElementSibling || null) !== entry.prevSib) return true;
+    cur = parent;
+  }
+  return false;
+}
+
+function evwtFindBotScope(el, ignoreSelectors, useShadow, opts) {
   if (!el || el.nodeType !== 1) return el;
+  const options = opts || {};
+  const existingDomEls = options.existingDomEls || null;
+  const otherReplyEls = options.otherReplyEls || null;
+  const maxDepth = typeof options.maxDepth === 'number' && options.maxDepth > 0 ? options.maxDepth : 8;
   if (evwtContainsUnignoredUserMessage(el, ignoreSelectors, useShadow)) {
     const nested = evwtQueryAllDeep(el, EVWT_BOT_TURN_CONTAINER_SELECTOR, useShadow).filter(
       (n) => evwtIsVisible(n) && !evwtIsUserMessageElement(n) && !evwtContainsUnignoredUserMessage(n, ignoreSelectors, useShadow)
@@ -309,7 +408,10 @@ function evwtFindBotScope(el, ignoreSelectors, useShadow) {
     if (evwtIsUserMessageElement(cur)) break;
     try {
       if (typeof cur.matches === 'function' && cur.matches(EVWT_BOT_TURN_CONTAINER_SELECTOR)) {
-        if (!evwtContainsUnignoredUserMessage(cur, ignoreSelectors, useShadow)) {
+        if (
+          !evwtContainsUnignoredUserMessage(cur, ignoreSelectors, useShadow) &&
+          !evwtContainsOtherReply(cur, el, otherReplyEls)
+        ) {
           best = cur;
         }
       }
@@ -317,20 +419,42 @@ function evwtFindBotScope(el, ignoreSelectors, useShadow) {
     cur = evwtParentCrossingShadow(cur);
   }
   if (best) return best;
-  const parent = el.parentElement;
-  if (
-    parent &&
-    parent.tagName !== 'BODY' &&
-    parent.tagName !== 'HTML' &&
-    parent.tagName !== 'MAIN' &&
-    parent.children &&
-    parent.children.length <= 10 &&
-    !evwtIsUserMessageElement(parent) &&
-    !evwtContainsUnignoredUserMessage(parent, ignoreSelectors, useShadow)
-  ) {
-    return parent;
+
+  const activeIsNew = Boolean(existingDomEls && !existingDomEls.has(el));
+  let scope = el;
+  let climbedNew = false;
+
+  if (activeIsNew) {
+    let anc = evwtParentCrossingShadow(el);
+    for (let depth = 0; depth < maxDepth && anc && anc.nodeType === 1; depth += 1) {
+      if (existingDomEls.has(anc)) break;
+      if (evwtIsThreadOrPageBoundary(anc, existingDomEls, true)) break;
+      if (evwtIsUserMessageElement(anc)) break;
+      if (evwtContainsUnignoredUserMessage(anc, ignoreSelectors, useShadow)) break;
+      if (evwtContainsOtherReply(anc, el, otherReplyEls)) break;
+      if (evwtContainsVisibleInputBox(anc, useShadow)) break;
+      if (anc.children && anc.children.length > 12) break;
+      scope = anc;
+      climbedNew = true;
+      anc = evwtParentCrossingShadow(anc);
+    }
   }
-  return el;
+
+  if (!climbedNew) {
+    let anc = evwtParentCrossingShadow(el);
+    for (let depth = 0; depth < 3 && anc && anc.nodeType === 1; depth += 1) {
+      if (evwtIsThreadOrPageBoundary(anc, existingDomEls, false)) break;
+      if (evwtIsUserMessageElement(anc)) break;
+      if (evwtContainsUnignoredUserMessage(anc, ignoreSelectors, useShadow)) break;
+      if (evwtContainsOtherReply(anc, el, otherReplyEls)) break;
+      if (evwtContainsVisibleInputBox(anc, useShadow)) break;
+      if (anc.children && anc.children.length > 10) break;
+      scope = anc;
+      anc = evwtParentCrossingShadow(anc);
+    }
+  }
+
+  return scope;
 }
 
 function evwtCollectCompletionMatches(root, completionSelectors, useShadow) {
@@ -350,14 +474,65 @@ function evwtCollectCompletionMatches(root, completionSelectors, useShadow) {
   return out;
 }
 
-function evwtHasNewCompletionControl(botScope, completionSelectors, existingCompletionEls, useShadow) {
+function evwtHasNewCompletionControl(botScope, completionSelectors, existingCompletionEls, useShadow, opts) {
   if (!botScope || !Array.isArray(completionSelectors) || completionSelectors.length === 0) return false;
-  const matches = evwtCollectCompletionMatches(botScope, completionSelectors, useShadow);
-  for (const el of matches) {
-    if (!existingCompletionEls || !existingCompletionEls.has(el)) {
-      return true;
-    }
+  const options = opts || {};
+  const activeEl = options.activeEl || null;
+  const existingDomEls = options.existingDomEls || null;
+  const baselineCompletionChain = options.baselineCompletionChain || null;
+  const otherReplyEls = options.otherReplyEls || null;
+  const ignoreSelectors = Array.isArray(options.ignoreSelectors) ? options.ignoreSelectors : [];
+
+  const activeIsNew = Boolean(activeEl && existingDomEls && !existingDomEls.has(activeEl));
+  const botScopeIsNew = Boolean(existingDomEls && !existingDomEls.has(botScope));
+
+  function isValidControl(el, inNewSubtree, moveStopRoot) {
+    if (!existingCompletionEls || !existingCompletionEls.has(el)) return true;
+    if (inNewSubtree) return true;
+    if (evwtHasCompletionMoved(el, baselineCompletionChain, moveStopRoot)) return true;
+    return false;
   }
+
+  const insideMatches = evwtCollectCompletionMatches(botScope, completionSelectors, useShadow);
+  for (const el of insideMatches) {
+    const inNew = botScopeIsNew || Boolean(activeIsNew && activeEl && evwtIsInsideNode(el, activeEl));
+    if (isValidControl(el, inNew, botScope)) return true;
+  }
+
+  const scopeParent = evwtParentCrossingShadow(botScope);
+  const stopSelf = activeEl || botScope;
+  let sib = botScope.nextElementSibling;
+  let visibleSteps = 0;
+  let totalSteps = 0;
+  while (sib && visibleSteps < 3 && totalSteps < 6) {
+    totalSteps += 1;
+    if (evwtIsUserMessageElement(sib) || evwtContainsUnignoredUserMessage(sib, ignoreSelectors, useShadow)) break;
+    if (evwtIsOtherReplyOrContains(sib, stopSelf, otherReplyEls)) break;
+    if (evwtContainsVisibleInputBox(sib, useShadow)) break;
+    if (!evwtIsVisible(sib)) {
+      sib = sib.nextElementSibling;
+      continue;
+    }
+    visibleSteps += 1;
+    const sibMatches = [];
+    const seen = new Set();
+    if (evwtNodeMatchesAny(sib, completionSelectors) && !evwtIsUserMessageElement(sib)) {
+      seen.add(sib);
+      sibMatches.push(sib);
+    }
+    for (const m of evwtCollectCompletionMatches(sib, completionSelectors, useShadow)) {
+      if (!seen.has(m)) {
+        seen.add(m);
+        sibMatches.push(m);
+      }
+    }
+    const sibIsNew = Boolean(existingDomEls && !existingDomEls.has(sib));
+    for (const el of sibMatches) {
+      if (isValidControl(el, sibIsNew, scopeParent)) return true;
+    }
+    sib = sib.nextElementSibling;
+  }
+
   return false;
 }
 
@@ -392,8 +567,10 @@ function evwtHasActiveLoadingUI(streamingSelectors, waitingSelectors, existingLo
   const matches = evwtCollectLoadingMatches(document, streamingSelectors, waitingSelectors, useShadow);
   for (const el of matches) {
     if (evwtIsInUnrelatedLandmark(el, activeReplyRoot)) continue;
-    if (activeReplyRoot && evwtIsInsideNode(el, activeReplyRoot)) return true;
     if (!existingLoadingEls || !existingLoadingEls.has(el)) return true;
+    if (activeReplyRoot && evwtIsInsideNode(el, activeReplyRoot) && el.getAttribute('aria-busy') === 'true') {
+      return true;
+    }
   }
   return false;
 }
@@ -710,6 +887,129 @@ function evwtExtractTableText(tableEl, ignores, waitingSelectors) {
   return lines.join('\\n');
 }
 
+function evwtIsControlDisabled(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.disabled === true) return true;
+  if (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled')) return true;
+  if ((el.getAttribute && (el.getAttribute('aria-disabled') || '').toLowerCase()) === 'true') return true;
+  const cls = typeof el.className === 'string' ? el.className : (el.getAttribute && el.getAttribute('class')) || '';
+  if (cls && /disabled/i.test(cls)) return true;
+  try {
+    const st = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+    if (st && st.pointerEvents === 'none') return true;
+  } catch (_) {}
+  return false;
+}
+
+const EVWT_NON_TEXT_INPUT_TYPE_SET = new Set([
+  'button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit',
+]);
+
+function evwtIsTextLikeInput(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = (el.tagName || '').toLowerCase();
+  if (tag === 'textarea') return true;
+  if (tag === 'input') {
+    const type = ((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+    return !EVWT_NON_TEXT_INPUT_TYPE_SET.has(type);
+  }
+  return false;
+}
+
+function evwtIsContentEditableEl(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.isContentEditable === true) return true;
+  if (!el.getAttribute) return false;
+  const ce = el.getAttribute('contenteditable');
+  return ce === '' || (ce !== null && ce.toLowerCase() === 'true');
+}
+
+function evwtFindInnerEditable(host, useShadow) {
+  if (!host || host.nodeType !== 1) {
+    return { control: host, inShadow: false, kind: 'contenteditable' };
+  }
+  if (evwtIsTextLikeInput(host)) {
+    return { control: host, inShadow: false, kind: (host.tagName || '').toLowerCase() };
+  }
+  const innerSel = 'textarea, input, [contenteditable="true"], [contenteditable=""]';
+  if (useShadow && host.shadowRoot) {
+    const shadowCandidates = evwtQueryAllDeep(host.shadowRoot, innerSel, true);
+    for (const c of shadowCandidates) {
+      if (!evwtIsVisible(c)) continue;
+      if (evwtIsControlDisabled(c) || c.readOnly) continue;
+      if (evwtIsTextLikeInput(c)) {
+        return { control: c, inShadow: true, kind: (c.tagName || '').toLowerCase() };
+      }
+      if (evwtIsContentEditableEl(c)) {
+        return { control: c, inShadow: true, kind: 'contenteditable' };
+      }
+    }
+  }
+  if (typeof host.querySelectorAll === 'function') {
+    try {
+      const lightCandidates = host.querySelectorAll(innerSel);
+      for (const c of lightCandidates) {
+        if (!evwtIsVisible(c)) continue;
+        if (evwtIsControlDisabled(c) || c.readOnly) continue;
+        if (evwtIsTextLikeInput(c)) {
+          return { control: c, inShadow: false, kind: (c.tagName || '').toLowerCase() };
+        }
+        if (evwtIsContentEditableEl(c)) {
+          return { control: c, inShadow: false, kind: 'contenteditable' };
+        }
+      }
+    } catch (_) {}
+  }
+  return { control: host, inShadow: false, kind: 'contenteditable' };
+}
+
+function evwtReadEditableValue(el, useShadow) {
+  if (!el) return '';
+  const resolved = evwtFindInnerEditable(el, useShadow);
+  const ctrl = resolved.control;
+  if (!ctrl) return '';
+  if (resolved.kind === 'textarea' || resolved.kind === 'input') {
+    return String(ctrl.value ?? '');
+  }
+  return String(ctrl.textContent ?? '');
+}
+
+function evwtCountVisibleUserMessages(useShadow) {
+  const els = evwtQueryAllDeep(document, EVWT_USER_MSG_SELECTOR, useShadow);
+  let count = 0;
+  for (const el of els) {
+    if (evwtIsVisible(el)) count += 1;
+  }
+  return count;
+}
+
+function evwtFindClickableInner(el, useShadow) {
+  if (!el || !useShadow || !el.shadowRoot) return null;
+  const candidates = evwtQueryAllDeep(
+    el.shadowRoot,
+    'button, [role="button"], li[role="listitem"], a[href]',
+    true,
+  );
+  for (const c of candidates) {
+    if (evwtIsVisible(c)) return c;
+  }
+  return null;
+}
+
+function evwtDispatchInputEvents(el, text) {
+  let dispatchedInput = false;
+  if (typeof InputEvent === 'function') {
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
+      dispatchedInput = true;
+    } catch (_) {}
+  }
+  if (!dispatchedInput) {
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  }
+  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
 function evwtExtractText(el, ignoreSelectors, waitingSelectors) {
   if (!el) return '';
   const ignores = Array.isArray(ignoreSelectors) ? ignoreSelectors : [];
@@ -777,7 +1077,11 @@ export const INJECT_INPUT_FN = new Function(
       const els = evwtQueryAllDeep(document, sel, useShadow);
       for (const el of els) {
         if (!evwtIsVisible(el)) continue;
-        if (el.disabled || el.readOnly) continue;
+        if (evwtIsControlDisabled(el) || el.readOnly) continue;
+        if (!evwtIsTextLikeInput(el) && !evwtIsContentEditableEl(el)) {
+          const resolved = evwtFindInnerEditable(el, useShadow);
+          if (resolved.control === el) continue;
+        }
         return { el, sel };
       }
     }
@@ -787,40 +1091,94 @@ export const INJECT_INPUT_FN = new Function(
   if (!found) return { ok: false, reason: 'No visible input element found' };
   const target = found.el;
   const tag = (target.tagName || '').toLowerCase();
+  const resolved = evwtFindInnerEditable(target, useShadow);
+  const control = resolved.control;
+  const innerTag = (control.tagName || '').toLowerCase();
+  const inShadow = resolved.inShadow;
 
-  if (tag === 'textarea' || tag === 'input') {
-    target.focus();
-    const protoObj = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  try { if (typeof window.focus === 'function') window.focus(); } catch (_) {}
+  if (inShadow && typeof target.focus === 'function') {
+    try { target.focus(); } catch (_) {}
+  }
+  if (typeof control.focus === 'function') {
+    try { control.focus(); } catch (_) {}
+  }
+
+  if (resolved.kind === 'textarea' || resolved.kind === 'input') {
+    const protoObj = resolved.kind === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(protoObj, 'value');
-    if (desc && desc.set) desc.set.call(target, text);
-    else target.value = text;
-    target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-    target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-    return { ok: true, selector: found.sel, mode: tag };
+    if (desc && desc.set) desc.set.call(control, text);
+    else control.value = text;
+    if (typeof control.setSelectionRange === 'function') {
+      try { control.setSelectionRange(text.length, text.length); } catch (_) {}
+    }
+    evwtDispatchInputEvents(control, text);
+    const readBack = String(control.value ?? '');
+    return {
+      ok: true,
+      selector: found.sel,
+      matchedTag: tag,
+      innerTag,
+      inShadow,
+      kind: resolved.kind,
+      mode: inShadow ? 'shadow-' + resolved.kind : resolved.kind,
+      valueLength: readBack.length,
+      valueMatches: readBack === text,
+    };
   }
 
   // contenteditable
-  target.focus();
   try {
     const selObj = window.getSelection();
     if (selObj) {
       const range = document.createRange();
-      range.selectNodeContents(target);
+      range.selectNodeContents(control);
       selObj.removeAllRanges();
       selObj.addRange(range);
     }
     const inserted = document.execCommand && document.execCommand('insertText', false, text);
     if (!inserted) {
-      target.textContent = text;
+      control.textContent = text;
     }
   } catch (_) {
-    target.textContent = text;
+    control.textContent = text;
   }
-  target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-  return { ok: true, selector: found.sel, mode: 'contenteditable' };
+  try {
+    const endSel = window.getSelection();
+    if (endSel) {
+      const endRange = document.createRange();
+      endRange.selectNodeContents(control);
+      endRange.collapse(false);
+      endSel.removeAllRanges();
+      endSel.addRange(endRange);
+    }
+  } catch (_) {}
+  evwtDispatchInputEvents(control, text);
+  const readBack = String(control.textContent ?? '');
+  return {
+    ok: true,
+    selector: found.sel,
+    matchedTag: tag,
+    innerTag,
+    inShadow,
+    kind: resolved.kind,
+    mode: inShadow ? 'shadow-contenteditable' : 'contenteditable',
+    valueLength: readBack.length,
+    valueMatches: readBack === text,
+  };
 `,
-) as (args: InjectInputArgs) => { ok: boolean; selector?: string; mode?: string; reason?: string };
+) as (args: InjectInputArgs) => {
+  ok: boolean;
+  selector?: string;
+  matchedTag?: string;
+  innerTag?: string;
+  inShadow?: boolean;
+  kind?: string;
+  mode?: string;
+  valueLength?: number;
+  valueMatches?: boolean;
+  reason?: string;
+};
 
 export interface SubmitButtonArgs {
   selectors: string[];
@@ -831,18 +1189,51 @@ export const CLICK_SUBMIT_FN = new Function(
   'args',
   `${DOM_HELPERS_JS}
   const { selectors, useShadow } = args;
+  let sawDisabledSelector = '';
   for (const sel of selectors) {
     const els = evwtQueryAllDeep(document, sel, useShadow);
     for (const el of els) {
       if (!evwtIsVisible(el)) continue;
-      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      el.click();
-      return { ok: true, selector: sel };
+      if (evwtIsControlDisabled(el)) {
+        if (!sawDisabledSelector) sawDisabledSelector = sel;
+        continue;
+      }
+      const inner = evwtFindClickableInner(el, useShadow);
+      if (inner && evwtIsControlDisabled(inner)) {
+        if (!sawDisabledSelector) sawDisabledSelector = sel;
+        continue;
+      }
+      const clickTarget = inner || el;
+      const evtInit = { bubbles: true, composed: true, cancelable: true, button: 0 };
+      if (typeof PointerEvent === 'function') {
+        try { clickTarget.dispatchEvent(new PointerEvent('pointerdown', evtInit)); } catch (_) {}
+      }
+      try { clickTarget.dispatchEvent(new MouseEvent('mousedown', evtInit)); } catch (_) {}
+      if (typeof PointerEvent === 'function') {
+        try { clickTarget.dispatchEvent(new PointerEvent('pointerup', evtInit)); } catch (_) {}
+      }
+      try { clickTarget.dispatchEvent(new MouseEvent('mouseup', evtInit)); } catch (_) {}
+      if (typeof clickTarget.click === 'function') {
+        clickTarget.click();
+      }
+      const matchedTag = (el.tagName || '').toLowerCase();
+      const method = inner ? 'shadow-click' : matchedTag === 'button' ? 'button-click' : 'composed-click';
+      return { ok: true, selector: sel, matchedTag, method };
     }
   }
-  return { ok: false };
+  return {
+    ok: false,
+    disabled: Boolean(sawDisabledSelector),
+    selector: sawDisabledSelector || undefined,
+  };
 `,
-) as (args: SubmitButtonArgs) => { ok: boolean; selector?: string };
+) as (args: SubmitButtonArgs) => {
+  ok: boolean;
+  selector?: string;
+  matchedTag?: string;
+  method?: string;
+  disabled?: boolean;
+};
 
 export interface SnapshotArgs {
   responseSelectors: string[];
@@ -865,6 +1256,7 @@ export interface ReplySnapshot {
   genericTexts: string[];
   selectorStates?: Record<string, SelectorSnapshot>;
   snapshotId?: string;
+  userMessageCount?: number;
   streaming: boolean;
 }
 
@@ -873,15 +1265,22 @@ export const TAKE_SNAPSHOT_FN = new Function(
   `${DOM_HELPERS_JS}
   const { responseSelectors, ignoreSelectors, useShadow, completionSelectors, waitingSelectors, streamingSelectors } = args;
   const existingEls = new WeakSet();
+  const existingDomEls = new WeakSet();
   const elementTexts = new WeakMap();
   const existingCompletionEls = new WeakSet();
+  const baselineCompletionChain = new WeakMap();
   const existingLoadingEls = new WeakSet();
+  const baselineResponseEls = [];
+  const baselineResponseSeen = new Set();
   const snapshotId = 'evwt-snap-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
   const snapRecord = {
     existingEls,
+    existingDomEls,
     elementTexts,
     existingCompletionEls,
+    baselineCompletionChain,
     existingLoadingEls,
+    baselineResponseEls,
     observer: null,
     obsOpts: null,
     observedRoots: null,
@@ -899,8 +1298,10 @@ export const TAKE_SNAPSHOT_FN = new Function(
     }
     store.set(snapshotId, snapRecord);
   }
+  evwtCollectAllDomElements(document, useShadow, existingDomEls);
   for (const el of evwtCollectCompletionMatches(document, completionSelectors, useShadow)) {
     existingCompletionEls.add(el);
+    baselineCompletionChain.set(el, evwtCaptureLocationChain(el, 8));
   }
   for (const el of evwtCollectLoadingMatches(document, streamingSelectors, waitingSelectors, useShadow)) {
     existingLoadingEls.add(el);
@@ -911,11 +1312,18 @@ export const TAKE_SNAPSHOT_FN = new Function(
   let lastText = '';
   const selectorStates = {};
   for (const sel of responseSelectors) {
+    const isGeneric = evwtIsGenericContainerSelector(sel);
     const els = evwtQueryAllDeep(document, sel, useShadow).filter((el) => evwtIsVisible(el) && !evwtIsUserMessageElement(el));
-    for (const el of els) existingEls.add(el);
+    for (const el of els) {
+      existingEls.add(el);
+      elementTexts.set(el, evwtExtractText(el, ignoreSelectors, waitingSelectors));
+      if (!isGeneric && !baselineResponseSeen.has(el)) {
+        baselineResponseSeen.add(el);
+        baselineResponseEls.push(el);
+      }
+    }
     const lastEl = els.length > 0 ? els[els.length - 1] : null;
-    const selLastText = lastEl ? evwtExtractText(lastEl, ignoreSelectors, waitingSelectors) : '';
-    if (lastEl) elementTexts.set(lastEl, selLastText);
+    const selLastText = lastEl ? (elementTexts.get(lastEl) || '') : '';
     selectorStates[sel] = { count: els.length, lastText: selLastText };
     if (matchedSelector === null && els.length > 0) {
       matchedSelector = sel;
@@ -934,9 +1342,662 @@ export const TAKE_SNAPSHOT_FN = new Function(
     elementTexts.set(el, t);
     if (t && t.length >= 2) genericTexts.push(t);
   }
-  return { matchedSelector, matchCount, lastText, genericTexts, selectorStates, snapshotId };
+  const userMessageCount = evwtCountVisibleUserMessages(useShadow);
+  return { matchedSelector, matchCount, lastText, genericTexts, selectorStates, snapshotId, userMessageCount };
 `,
 ) as (args: SnapshotArgs) => Omit<ReplySnapshot, 'streaming'>;
+
+export interface FocusInputArgs {
+  focusSelectors: string[];
+  genericFocusSelectors: string[];
+  useShadow: boolean;
+}
+
+export const FOCUS_INPUT_FN = new Function(
+  'args',
+  `${DOM_HELPERS_JS}
+  const { focusSelectors, genericFocusSelectors, useShadow } = args;
+  function findInput(sels) {
+    for (const sel of sels || []) {
+      const els = evwtQueryAllDeep(document, sel, useShadow);
+      for (const el of els) {
+        if (!evwtIsVisible(el)) continue;
+        if (evwtIsControlDisabled(el) || el.readOnly) continue;
+        return el;
+      }
+    }
+    return null;
+  }
+  const target = findInput(focusSelectors) || findInput(genericFocusSelectors);
+  if (!target) return { ok: false };
+  const resolved = evwtFindInnerEditable(target, useShadow);
+  const control = resolved.control || target;
+  try { if (typeof window.focus === 'function') window.focus(); } catch (_) {}
+  if (resolved.inShadow && typeof target.focus === 'function') {
+    try { target.focus(); } catch (_) {}
+  }
+  if (typeof control.focus === 'function') {
+    try { control.focus(); } catch (_) {}
+  }
+  return {
+    ok: true,
+    focusedTag: (control.tagName || '').toLowerCase(),
+    inShadow: Boolean(resolved.inShadow),
+  };
+`,
+) as (args: FocusInputArgs) => { ok: boolean; focusedTag?: string; inShadow?: boolean };
+
+export interface CheckSubmitEffectArgs {
+  inputSelectors: string[];
+  genericInputSelectors: string[];
+  useShadow: boolean;
+  snapshotId?: string;
+}
+
+export interface CheckSubmitEffectResult {
+  inputFound: boolean;
+  inputLength: number;
+  userMessageCount: number;
+  mutationSeq: number;
+  matchedTag?: string;
+  innerTag?: string;
+  inShadow?: boolean;
+}
+
+export const CHECK_SUBMIT_EFFECT_FN = new Function(
+  'args',
+  `${DOM_HELPERS_JS}
+  const { inputSelectors, genericInputSelectors, useShadow, snapshotId } = args;
+  function findInput(sels) {
+    for (const sel of sels || []) {
+      const els = evwtQueryAllDeep(document, sel, useShadow);
+      for (const el of els) {
+        if (!evwtIsVisible(el)) continue;
+        if (evwtIsControlDisabled(el) || el.readOnly) continue;
+        if (!evwtIsTextLikeInput(el) && !evwtIsContentEditableEl(el)) {
+          const resolved = evwtFindInnerEditable(el, useShadow);
+          if (resolved.control === el) continue;
+        }
+        return el;
+      }
+    }
+    return null;
+  }
+  const inp = findInput(inputSelectors) || findInput(genericInputSelectors);
+  const inputFound = Boolean(inp);
+  const resolved = inp ? evwtFindInnerEditable(inp, useShadow) : null;
+  const inputLength = inp ? evwtReadEditableValue(inp, useShadow).length : 0;
+  const userMessageCount = evwtCountVisibleUserMessages(useShadow);
+  const snapStore = evwtGetSnapshotStore();
+  const snapRecord = snapStore && snapshotId ? snapStore.get(snapshotId) : null;
+  const mutationSeq = snapRecord ? snapRecord.mutationSeq : 0;
+  return {
+    inputFound,
+    inputLength,
+    userMessageCount,
+    mutationSeq,
+    matchedTag: inp ? (inp.tagName || '').toLowerCase() : '',
+    innerTag: resolved && resolved.control ? (resolved.control.tagName || '').toLowerCase() : '',
+    inShadow: Boolean(resolved && resolved.inShadow),
+  };
+`,
+) as (args: CheckSubmitEffectArgs) => CheckSubmitEffectResult;
+
+export interface InspectActiveElementArgs {
+  inputSelectors: string[];
+  useShadow: boolean;
+}
+
+export interface InspectActiveElementResult {
+  isIframe: boolean;
+  hasActive: boolean;
+  activeTag: string;
+  hostTag: string;
+  inShadow: boolean;
+  isDirectlyEditable: boolean;
+  hasInnerEditable: boolean;
+  innerTag: string;
+  isProfileInput: boolean;
+  valueLength: number;
+  iframeName?: string;
+  iframeId?: string;
+  iframeSrc?: string;
+}
+
+export const INSPECT_ACTIVE_ELEMENT_FN = new Function(
+  'args',
+  `${DOM_HELPERS_JS}
+  const { inputSelectors, useShadow } = args || {};
+  const sels = Array.isArray(inputSelectors) ? inputSelectors : [];
+  let el = document.activeElement;
+  const hostTag = el ? (el.tagName || '').toLowerCase() : '';
+  let inShadow = false;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    inShadow = true;
+    el = el.shadowRoot.activeElement;
+  }
+  if (el && (el.tagName || '').toLowerCase() === 'iframe') {
+    return {
+      isIframe: true,
+      hasActive: true,
+      activeTag: 'iframe',
+      hostTag,
+      inShadow,
+      isDirectlyEditable: false,
+      hasInnerEditable: false,
+      innerTag: '',
+      isProfileInput: false,
+      valueLength: 0,
+      iframeName: el.getAttribute('name') || '',
+      iframeId: el.getAttribute('id') || '',
+      iframeSrc: el.getAttribute('src') || '',
+    };
+  }
+  if (!el || el === document.body || el === document.documentElement) {
+    return {
+      isIframe: false,
+      hasActive: false,
+      activeTag: el ? (el.tagName || '').toLowerCase() : '',
+      hostTag: '',
+      inShadow: false,
+      isDirectlyEditable: false,
+      hasInnerEditable: false,
+      innerTag: '',
+      isProfileInput: false,
+      valueLength: 0,
+    };
+  }
+  const activeTag = (el.tagName || '').toLowerCase();
+  const isDirectlyEditable =
+    !evwtIsControlDisabled(el) &&
+    !el.readOnly &&
+    (evwtIsTextLikeInput(el) || evwtIsContentEditableEl(el));
+  let isProfileInput = false;
+  let matchedHost = null;
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (sels.length > 0 && evwtNodeMatchesAny(cur, sels)) {
+      isProfileInput = true;
+      matchedHost = cur;
+      break;
+    }
+    cur = evwtParentCrossingShadow(cur);
+  }
+  let hasInnerEditable = false;
+  let innerTag = '';
+  let valueLength = 0;
+  if (isDirectlyEditable) {
+    innerTag = activeTag;
+    valueLength = evwtIsTextLikeInput(el)
+      ? String(el.value ?? '').length
+      : String(el.textContent ?? '').length;
+  } else {
+    const probeHost = matchedHost || el;
+    const resolved = evwtFindInnerEditable(probeHost, useShadow);
+    if (
+      resolved &&
+      resolved.control &&
+      resolved.control !== probeHost &&
+      (evwtIsTextLikeInput(resolved.control) || evwtIsContentEditableEl(resolved.control))
+    ) {
+      hasInnerEditable = true;
+      innerTag = (resolved.control.tagName || '').toLowerCase();
+      valueLength = evwtReadEditableValue(probeHost, useShadow).length;
+    }
+  }
+  return {
+    isIframe: false,
+    hasActive: true,
+    activeTag,
+    hostTag,
+    inShadow,
+    isDirectlyEditable,
+    hasInnerEditable,
+    innerTag,
+    isProfileInput,
+    valueLength,
+  };
+`,
+) as (args: InspectActiveElementArgs) => InspectActiveElementResult;
+
+export interface RemoteInsertTextArgs {
+  mode: 'active' | 'profile';
+  selectors: string[];
+  genericSelectors: string[];
+  text: string;
+  useShadow: boolean;
+  focusOnly?: boolean;
+}
+
+export interface RemoteInsertTextResult {
+  ok: boolean;
+  selector?: string;
+  matchedTag?: string;
+  innerTag?: string;
+  inShadow?: boolean;
+  kind?: string;
+  mode?: string;
+  previousLength?: number;
+  valueLength?: number;
+  reason?: string;
+}
+
+export const REMOTE_INSERT_TEXT_FN = new Function(
+  'args',
+  `${DOM_HELPERS_JS}
+  const { mode, selectors, genericSelectors, text, useShadow, focusOnly } = args;
+  const sels = Array.isArray(selectors) ? selectors : [];
+  const genSels = Array.isArray(genericSelectors) ? genericSelectors : [];
+  const insertStr = String(text ?? '');
+
+  function findInput(list) {
+    for (const sel of list) {
+      const els = evwtQueryAllDeep(document, sel, useShadow);
+      for (const el of els) {
+        if (!evwtIsVisible(el)) continue;
+        if (evwtIsControlDisabled(el) || el.readOnly) continue;
+        if (!evwtIsTextLikeInput(el) && !evwtIsContentEditableEl(el)) {
+          const resolved = evwtFindInnerEditable(el, useShadow);
+          if (resolved.control === el) continue;
+        }
+        return { el, sel };
+      }
+    }
+    return null;
+  }
+
+  let target = null;
+  let control = null;
+  let inShadow = false;
+  let kind = 'contenteditable';
+  let matchedTag = '';
+  let selector = undefined;
+
+  if (mode === 'active') {
+    let el = document.activeElement;
+    const topTag = el ? (el.tagName || '').toLowerCase() : '';
+    let descendedShadow = false;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+      descendedShadow = true;
+      el = el.shadowRoot.activeElement;
+    }
+    if (!el || el === document.body || el === document.documentElement) {
+      return { ok: false, reason: 'No active element' };
+    }
+    if (
+      !evwtIsControlDisabled(el) &&
+      !el.readOnly &&
+      (evwtIsTextLikeInput(el) || evwtIsContentEditableEl(el))
+    ) {
+      target = el;
+      control = el;
+      inShadow = descendedShadow;
+      kind = evwtIsTextLikeInput(el) ? (el.tagName || '').toLowerCase() : 'contenteditable';
+      matchedTag = topTag || (el.tagName || '').toLowerCase();
+    } else {
+      let matchedHost = null;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        if (sels.length > 0 && evwtNodeMatchesAny(cur, sels)) {
+          matchedHost = cur;
+          break;
+        }
+        cur = evwtParentCrossingShadow(cur);
+      }
+      const probeHost = matchedHost || el;
+      const resolved = evwtFindInnerEditable(probeHost, useShadow);
+      if (
+        !resolved ||
+        !resolved.control ||
+        resolved.control === probeHost ||
+        (!evwtIsTextLikeInput(resolved.control) && !evwtIsContentEditableEl(resolved.control))
+      ) {
+        return { ok: false, reason: 'Active element has no inner editable control' };
+      }
+      target = probeHost;
+      control = resolved.control;
+      inShadow = Boolean(resolved.inShadow);
+      kind = resolved.kind;
+      matchedTag = (probeHost.tagName || '').toLowerCase();
+    }
+  } else {
+    const found = findInput(sels) || findInput(genSels);
+    if (!found) {
+      return { ok: false, reason: 'No visible input element found' };
+    }
+    const resolved = evwtFindInnerEditable(found.el, useShadow);
+    target = found.el;
+    control = resolved.control;
+    inShadow = Boolean(resolved.inShadow);
+    kind = resolved.kind;
+    matchedTag = (found.el.tagName || '').toLowerCase();
+    selector = found.sel;
+  }
+
+  const innerTag = (control.tagName || '').toLowerCase();
+  try { if (typeof window.focus === 'function') window.focus(); } catch (_) {}
+  if (inShadow && typeof target.focus === 'function') {
+    try { target.focus(); } catch (_) {}
+  }
+  if (typeof control.focus === 'function') {
+    try { control.focus(); } catch (_) {}
+  }
+
+  const previousLength =
+    kind === 'textarea' || kind === 'input'
+      ? String(control.value ?? '').length
+      : String(control.textContent ?? '').length;
+
+  if (focusOnly === true) {
+    return {
+      ok: true,
+      selector,
+      matchedTag,
+      innerTag,
+      inShadow,
+      kind,
+      mode: inShadow ? 'shadow-' + kind : kind,
+      previousLength,
+      valueLength: previousLength,
+    };
+  }
+
+  if (kind === 'textarea' || kind === 'input') {
+    const cur = String(control.value ?? '');
+    const start = typeof control.selectionStart === 'number' ? control.selectionStart : cur.length;
+    const end = typeof control.selectionEnd === 'number' ? control.selectionEnd : cur.length;
+    const nextVal = cur.slice(0, start) + insertStr + cur.slice(end);
+    const protoObj = kind === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(protoObj, 'value');
+    if (desc && desc.set) desc.set.call(control, nextVal);
+    else control.value = nextVal;
+    const caret = start + insertStr.length;
+    if (typeof control.setSelectionRange === 'function') {
+      try { control.setSelectionRange(caret, caret); } catch (_) {}
+    }
+    evwtDispatchInputEvents(control, insertStr);
+    const readBack = String(control.value ?? '');
+    return {
+      ok: true,
+      selector,
+      matchedTag,
+      innerTag,
+      inShadow,
+      kind,
+      mode: inShadow ? 'shadow-' + kind : kind,
+      previousLength,
+      valueLength: readBack.length,
+    };
+  }
+
+  // contenteditable
+  try {
+    const selObj = window.getSelection();
+    if (selObj) {
+      const hasRangeInside =
+        selObj.rangeCount > 0 &&
+        evwtIsInsideNode(selObj.anchorNode, control) &&
+        evwtIsInsideNode(selObj.focusNode, control);
+      if (!hasRangeInside) {
+        const range = document.createRange();
+        range.selectNodeContents(control);
+        range.collapse(false);
+        selObj.removeAllRanges();
+        selObj.addRange(range);
+      }
+    }
+    const inserted = document.execCommand && document.execCommand('insertText', false, insertStr);
+    if (!inserted) {
+      control.textContent = String(control.textContent ?? '') + insertStr;
+    }
+  } catch (_) {
+    control.textContent = String(control.textContent ?? '') + insertStr;
+  }
+  evwtDispatchInputEvents(control, insertStr);
+  const readBack = String(control.textContent ?? '');
+  return {
+    ok: true,
+    selector,
+    matchedTag,
+    innerTag,
+    inShadow,
+    kind,
+    mode: inShadow ? 'shadow-' + kind : kind,
+    previousLength,
+    valueLength: readBack.length,
+  };
+`,
+) as (args: RemoteInsertTextArgs) => RemoteInsertTextResult;
+
+export interface CheckNudgeInputArgs {
+  nudgeMode: 'active' | 'profile';
+  nudgeSelectors: string[];
+  nudgeGenericSelectors: string[];
+  useShadow: boolean;
+  expectedChar?: string;
+  expectedLengthBefore?: number;
+  expectedExactText?: string;
+  restoreExactText?: boolean;
+  refocusOnly?: boolean;
+}
+
+export interface CheckNudgeInputResult {
+  ok: boolean;
+  kind?: string;
+  inShadow?: boolean;
+  valueLength?: number;
+  atMaxLength?: boolean;
+  insertedExpectedChar?: boolean;
+  matchesExactText?: boolean;
+  restored?: boolean;
+}
+
+export const CHECK_NUDGE_INPUT_FN = new Function(
+  'args',
+  `${DOM_HELPERS_JS}
+  const {
+    nudgeMode,
+    nudgeSelectors,
+    nudgeGenericSelectors,
+    useShadow,
+    expectedChar,
+    expectedLengthBefore,
+    expectedExactText,
+    restoreExactText,
+    refocusOnly,
+  } = args || {};
+  const sels = Array.isArray(nudgeSelectors) ? nudgeSelectors : [];
+  const genSels = Array.isArray(nudgeGenericSelectors) ? nudgeGenericSelectors : [];
+
+  function findInput(list) {
+    for (const sel of list) {
+      const els = evwtQueryAllDeep(document, sel, useShadow);
+      for (const el of els) {
+        if (!evwtIsVisible(el)) continue;
+        if (evwtIsControlDisabled(el) || el.readOnly) continue;
+        if (!evwtIsTextLikeInput(el) && !evwtIsContentEditableEl(el)) {
+          const resolved = evwtFindInnerEditable(el, useShadow);
+          if (resolved.control === el) continue;
+        }
+        return el;
+      }
+    }
+    return null;
+  }
+
+  let target = null;
+  let control = null;
+  let inShadow = false;
+  let kind = 'contenteditable';
+
+  if (nudgeMode === 'active') {
+    let el = document.activeElement;
+    let descendedShadow = false;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+      descendedShadow = true;
+      el = el.shadowRoot.activeElement;
+    }
+    if (el && el !== document.body && el !== document.documentElement) {
+      if (
+        !evwtIsControlDisabled(el) &&
+        !el.readOnly &&
+        (evwtIsTextLikeInput(el) || evwtIsContentEditableEl(el))
+      ) {
+        target = el;
+        control = el;
+        inShadow = descendedShadow;
+        kind = evwtIsTextLikeInput(el) ? (el.tagName || '').toLowerCase() : 'contenteditable';
+      } else {
+        const resolvedActive = evwtFindInnerEditable(el, useShadow);
+        if (
+          resolvedActive &&
+          resolvedActive.control &&
+          resolvedActive.control !== el &&
+          (evwtIsTextLikeInput(resolvedActive.control) || evwtIsContentEditableEl(resolvedActive.control))
+        ) {
+          target = el;
+          control = resolvedActive.control;
+          inShadow = Boolean(resolvedActive.inShadow);
+          kind = resolvedActive.kind;
+        }
+      }
+    }
+  }
+
+  if (!control) {
+    const foundEl = findInput(sels) || findInput(genSels);
+    if (foundEl) {
+      const resolved = evwtFindInnerEditable(foundEl, useShadow);
+      target = foundEl;
+      control = resolved.control;
+      inShadow = Boolean(resolved.inShadow);
+      kind = resolved.kind;
+    }
+  }
+
+  if (!control) {
+    return { ok: false };
+  }
+
+  function collapseToEnd(el) {
+    if (kind === 'textarea' || kind === 'input') {
+      const len = String(el.value ?? '').length;
+      if (typeof el.setSelectionRange === 'function') {
+        try { el.setSelectionRange(len, len); } catch (_) {}
+      }
+      return;
+    }
+    try {
+      const endSel = window.getSelection();
+      if (endSel) {
+        const endRange = document.createRange();
+        endRange.selectNodeContents(el);
+        endRange.collapse(false);
+        endSel.removeAllRanges();
+        endSel.addRange(endRange);
+      }
+    } catch (_) {}
+  }
+
+  if (refocusOnly === true) {
+    try { if (typeof window.focus === 'function') window.focus(); } catch (_) {}
+    if (inShadow && target && typeof target.focus === 'function') {
+      try { target.focus(); } catch (_) {}
+    }
+    if (typeof control.focus === 'function') {
+      try { control.focus(); } catch (_) {}
+    }
+    collapseToEnd(control);
+    const curRefocusVal = kind === 'textarea' || kind === 'input'
+      ? String(control.value ?? '')
+      : String(control.textContent ?? '');
+    return {
+      ok: true,
+      kind,
+      inShadow,
+      valueLength: curRefocusVal.length,
+    };
+  }
+
+  let curVal = kind === 'textarea' || kind === 'input'
+    ? String(control.value ?? '')
+    : String(control.textContent ?? '');
+  let valueLength = curVal.length;
+  const atMaxLength =
+    (kind === 'textarea' || kind === 'input') &&
+    typeof control.maxLength === 'number' &&
+    control.maxLength > 0 &&
+    valueLength >= control.maxLength;
+
+  let insertedExpectedChar = undefined;
+  if (typeof expectedChar === 'string' && expectedChar.length === 1 && typeof expectedLengthBefore === 'number') {
+    if (valueLength !== expectedLengthBefore + 1) {
+      insertedExpectedChar = false;
+    } else if (kind === 'textarea' || kind === 'input') {
+      const pos = typeof control.selectionStart === 'number' ? control.selectionStart : valueLength;
+      insertedExpectedChar = pos > 0 && curVal.charAt(pos - 1) === expectedChar;
+    } else {
+      let matchedBeforeCaret = false;
+      try {
+        const selObj = window.getSelection();
+        if (
+          selObj &&
+          selObj.rangeCount > 0 &&
+          selObj.isCollapsed &&
+          evwtIsInsideNode(selObj.anchorNode, control)
+        ) {
+          if (selObj.anchorNode && selObj.anchorNode.nodeType === 3 && selObj.anchorOffset > 0) {
+            const nodeText = selObj.anchorNode.nodeValue || '';
+            matchedBeforeCaret = nodeText.charAt(selObj.anchorOffset - 1) === expectedChar;
+          } else {
+            matchedBeforeCaret = curVal.endsWith(expectedChar);
+          }
+        } else {
+          matchedBeforeCaret = curVal.endsWith(expectedChar);
+        }
+      } catch (_) {
+        matchedBeforeCaret = curVal.endsWith(expectedChar);
+      }
+      insertedExpectedChar = matchedBeforeCaret;
+    }
+  }
+
+  let matchesExactText = undefined;
+  let restored = false;
+  if (typeof expectedExactText === 'string') {
+    matchesExactText = curVal === expectedExactText;
+    if (restoreExactText === true && !matchesExactText) {
+      if (kind === 'textarea' || kind === 'input') {
+        const protoObj = kind === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(protoObj, 'value');
+        if (desc && desc.set) desc.set.call(control, expectedExactText);
+        else control.value = expectedExactText;
+      } else {
+        control.textContent = expectedExactText;
+      }
+      collapseToEnd(control);
+      evwtDispatchInputEvents(control, expectedExactText);
+      curVal = kind === 'textarea' || kind === 'input'
+        ? String(control.value ?? '')
+        : String(control.textContent ?? '');
+      valueLength = curVal.length;
+      matchesExactText = curVal === expectedExactText;
+      restored = true;
+    }
+  }
+
+  return {
+    ok: true,
+    kind,
+    inShadow,
+    valueLength,
+    atMaxLength,
+    insertedExpectedChar,
+    matchesExactText,
+    restored,
+  };
+`,
+) as (args: CheckNudgeInputArgs) => CheckNudgeInputResult;
 
 export const DISPOSE_SNAPSHOT_FN = new Function(
   'args',
@@ -1000,9 +2061,12 @@ export const POLL_REPLY_FN = new Function(
   const snapStore = evwtGetSnapshotStore();
   const snapRecord = snapStore && snapshot && snapshot.snapshotId ? snapStore.get(snapshot.snapshotId) : null;
   const existingEls = snapRecord ? snapRecord.existingEls : null;
+  const existingDomEls = snapRecord ? snapRecord.existingDomEls : null;
   const elementTexts = snapRecord ? snapRecord.elementTexts : null;
   const existingCompletionEls = snapRecord ? snapRecord.existingCompletionEls : null;
+  const baselineCompletionChain = snapRecord ? snapRecord.baselineCompletionChain : null;
   const existingLoadingEls = snapRecord ? snapRecord.existingLoadingEls : null;
+  const baselineResponseEls = snapRecord && Array.isArray(snapRecord.baselineResponseEls) ? snapRecord.baselineResponseEls : [];
   const states = snapshot && snapshot.selectorStates ? snapshot.selectorStates : null;
 
   for (const sel of responseSelectors) {
@@ -1013,55 +2077,93 @@ export const POLL_REPLY_FN = new Function(
         : { count: 0, lastText: '' };
     const els = evwtQueryAllDeep(document, sel, useShadow).filter((el) => evwtIsVisible(el) && !evwtIsUserMessageElement(el));
     if (els.length === 0) continue;
-    const lastEl = els[els.length - 1];
-    if (evwtIsWaitingElement(lastEl, waitingSelectors)) {
-      const isNewWait = els.length > prev.count || (existingEls ? !existingEls.has(lastEl) : true);
-      const waitText = evwtNormSpace(lastEl.textContent || '');
-      const ownPrevWait = elementTexts && elementTexts.has(lastEl) ? elementTexts.get(lastEl) : prev.lastText;
-      if (isNewWait || waitText !== ownPrevWait) {
-        progress = true;
-        source = sel;
-        activeEl = lastEl;
-        break;
+
+    const newEls = existingEls
+      ? els.filter((el) => !existingEls.has(el))
+      : els.length > prev.count
+        ? els.slice(prev.count)
+        : [];
+    const newElSet = new Set(newEls);
+
+    let selCandidate = '';
+    let selActiveEl = null;
+    let selProgressEl = null;
+
+    // Pass 1: inspect newly added elements (newest to oldest) so appended turns inserted before a persistent trailing node are detected.
+    for (let i = newEls.length - 1; i >= 0; i -= 1) {
+      const el = newEls[i];
+      if (evwtIsWaitingElement(el, waitingSelectors)) {
+        if (!selProgressEl) selProgressEl = el;
+        continue;
       }
-      continue;
-    }
-    const isNewElement = els.length > prev.count || (existingEls ? !existingEls.has(lastEl) : false);
-    const currentLast = evwtExtractText(lastEl, ignoreSelectors, waitingSelectors);
-    if (!currentLast) {
-      if (isNewElement && evwtContainsVisibleWaitingElement(lastEl, waitingSelectors, useShadow)) {
-        progress = true;
-        source = sel;
-        activeEl = lastEl;
-        break;
+      const currentText = evwtExtractText(el, ignoreSelectors, waitingSelectors);
+      if (!currentText) {
+        if (evwtContainsVisibleWaitingElement(el, waitingSelectors, useShadow) && !selProgressEl) {
+          selProgressEl = el;
+        }
+        continue;
       }
-      continue;
-    }
-    const isExplicitAssistant = evwtIsAssistantMessageElement(lastEl) && !evwtContainsUnignoredUserMessage(lastEl, ignoreSelectors, useShadow);
-    const isMixedOrGeneric = !isExplicitAssistant && (evwtIsGenericContainerSelector(sel) || evwtContainsUnignoredUserMessage(lastEl, ignoreSelectors, useShadow));
-    let candidate = '';
-    if (isNewElement) {
-      candidate = isMixedOrGeneric ? evwtStripEchoedPrompt(currentLast, normPrompt) : currentLast;
-    } else {
-      if (existingEls && existingEls.has(lastEl) && !elementTexts.has(lastEl)) continue;
-      const ownPrevText = elementTexts && elementTexts.has(lastEl) ? elementTexts.get(lastEl) : prev.lastText;
-      if (currentLast !== ownPrevText) {
-        candidate = isMixedOrGeneric
-          ? evwtStripEchoedPrompt(evwtStripPreviousPrefix(currentLast, ownPrevText), normPrompt)
-          : currentLast;
+      const isExplicitAssistant = evwtIsAssistantMessageElement(el) && !evwtContainsUnignoredUserMessage(el, ignoreSelectors, useShadow);
+      const isMixedOrGeneric = !isExplicitAssistant && (evwtIsGenericContainerSelector(sel) || evwtContainsUnignoredUserMessage(el, ignoreSelectors, useShadow));
+      const candidate = isMixedOrGeneric ? evwtStripEchoedPrompt(currentText, normPrompt) : currentText;
+      if (!candidate) continue;
+      if (progressRegexes.length > 0 && evwtIsProgressText(candidate, progressRegexes)) {
+        if (!selProgressEl) selProgressEl = el;
+        continue;
       }
-    }
-    if (!candidate) continue;
-    if (progressRegexes.length > 0 && evwtIsProgressText(candidate, progressRegexes)) {
-      progress = true;
-      source = sel;
-      activeEl = lastEl;
+      selCandidate = candidate;
+      selActiveEl = el;
       break;
     }
-    text = candidate;
-    source = sel;
-    activeEl = lastEl;
-    break;
+
+    // Pass 2: if no new element produced a reply, inspect existing elements whose text changed (newest to oldest).
+    if (!selCandidate) {
+      for (let i = els.length - 1; i >= 0; i -= 1) {
+        const el = els[i];
+        if (newElSet.has(el)) continue;
+        if (evwtIsWaitingElement(el, waitingSelectors)) {
+          const waitText = evwtNormSpace(el.textContent || '');
+          const ownPrevWait = elementTexts && elementTexts.has(el) ? elementTexts.get(el) : (i === els.length - 1 ? prev.lastText : '');
+          if (waitText !== ownPrevWait && !selProgressEl) {
+            selProgressEl = el;
+          }
+          continue;
+        }
+        if (existingEls && existingEls.has(el) && elementTexts && !elementTexts.has(el)) continue;
+        const ownPrevText = elementTexts && elementTexts.has(el)
+          ? elementTexts.get(el)
+          : (i === els.length - 1 ? prev.lastText : '');
+        const currentText = evwtExtractText(el, ignoreSelectors, waitingSelectors);
+        if (!currentText || currentText === ownPrevText) continue;
+        const isExplicitAssistant = evwtIsAssistantMessageElement(el) && !evwtContainsUnignoredUserMessage(el, ignoreSelectors, useShadow);
+        const isMixedOrGeneric = !isExplicitAssistant && (evwtIsGenericContainerSelector(sel) || evwtContainsUnignoredUserMessage(el, ignoreSelectors, useShadow));
+        const strippedPrefix = evwtStripPreviousPrefix(currentText, ownPrevText);
+        const candidate = (isMixedOrGeneric || strippedPrefix !== currentText)
+          ? evwtStripEchoedPrompt(strippedPrefix, normPrompt)
+          : currentText;
+        if (!candidate) continue;
+        if (progressRegexes.length > 0 && evwtIsProgressText(candidate, progressRegexes)) {
+          if (!selProgressEl) selProgressEl = el;
+          continue;
+        }
+        selCandidate = candidate;
+        selActiveEl = el;
+        break;
+      }
+    }
+
+    if (selCandidate) {
+      text = selCandidate;
+      source = sel;
+      activeEl = selActiveEl;
+      break;
+    }
+    if (selProgressEl) {
+      progress = true;
+      source = sel;
+      activeEl = selProgressEl;
+      break;
+    }
   }
 
   // Generic heuristic fallback: largest newly added text block excluding echoed prompt
@@ -1151,9 +2253,40 @@ export const POLL_REPLY_FN = new Function(
   }
 
   let activeReplyRoot = snapRecord ? snapRecord.activeReplyRoot : null;
-  let completionDetected = false;
+  let botScope = null;
+  let siblingStopReplyEls = null;
   if (activeEl) {
-    const botScope = evwtFindBotScope(activeEl, ignoreSelectors, useShadow);
+    const baselineOtherReplyEls = baselineResponseEls.filter(
+      (other) =>
+        other &&
+        other !== activeEl &&
+        other.isConnected !== false &&
+        evwtIsVisible(other) &&
+        !evwtIsInsideNode(other, activeEl) &&
+        !evwtIsInsideNode(activeEl, other),
+    );
+    const stopSet = new Set(baselineOtherReplyEls);
+    if (source && source !== 'none' && source !== 'generic-diff' && !evwtIsGenericContainerSelector(source)) {
+      const currentMatches = evwtQueryAllDeep(document, source, useShadow).filter(
+        (el) => evwtIsVisible(el) && !evwtIsUserMessageElement(el),
+      );
+      for (const el of currentMatches) {
+        if (
+          el &&
+          el !== activeEl &&
+          el.isConnected !== false &&
+          !evwtIsInsideNode(el, activeEl) &&
+          !evwtIsInsideNode(activeEl, el)
+        ) {
+          stopSet.add(el);
+        }
+      }
+    }
+    siblingStopReplyEls = [...stopSet];
+    botScope = evwtFindBotScope(activeEl, ignoreSelectors, useShadow, {
+      existingDomEls,
+      otherReplyEls: baselineOtherReplyEls,
+    });
     activeReplyRoot = botScope;
     if (snapRecord) {
       snapRecord.activeReplyRoot = botScope;
@@ -1161,10 +2294,25 @@ export const POLL_REPLY_FN = new Function(
         evwtObserveShadowRoots(snapRecord.observer, botScope, snapRecord.observedRoots, useShadow, snapRecord.obsOpts);
       }
     }
-    completionDetected = evwtHasNewCompletionControl(botScope, completionSelectors, existingCompletionEls, useShadow);
   }
 
   const loading = evwtHasActiveLoadingUI(streamingSelectors, waitingSelectors, existingLoadingEls, activeReplyRoot, useShadow);
+  let completionDetected = false;
+  if (activeEl && botScope && text && !progress && !loading) {
+    completionDetected = evwtHasNewCompletionControl(
+      botScope,
+      completionSelectors,
+      existingCompletionEls,
+      useShadow,
+      {
+        activeEl,
+        existingDomEls,
+        baselineCompletionChain,
+        otherReplyEls: siblingStopReplyEls,
+        ignoreSelectors,
+      },
+    );
+  }
   const mutationSeq = snapRecord ? snapRecord.mutationSeq : 0;
   const msSinceLastMutation = snapRecord && snapRecord.lastMutationAt > 0
     ? Math.max(0, Date.now() - snapRecord.lastMutationAt)
@@ -1182,6 +2330,86 @@ export const POLL_REPLY_FN = new Function(
   };
 `,
 ) as (args: PollReplyArgs) => PollReplyResult;
+
+export interface ChatStateArgs {
+  responseSelectors: string[];
+  inputSelectors: string[];
+  genericInputSelectors: string[];
+  ignoreSelectors: string[];
+  waitingSelectors?: string[];
+  useShadow: boolean;
+}
+
+export interface ChatStateSnapshot {
+  specificCount: number;
+  totalCount: number;
+  lastText: string;
+  textLength: number;
+  allTexts: string[];
+  inputFound: boolean;
+  inputEmpty: boolean;
+}
+
+export const CHAT_STATE_FN = new Function(
+  'args',
+  `${DOM_HELPERS_JS}
+  const { responseSelectors, inputSelectors, genericInputSelectors, ignoreSelectors, waitingSelectors, useShadow } = args;
+  const specificSeen = new Set();
+  const totalSeen = new Set();
+  const texts = [];
+  let lastText = '';
+  let textLength = 0;
+
+  for (const sel of responseSelectors || []) {
+    const isGeneric = evwtIsGenericContainerSelector(sel);
+    const els = evwtQueryAllDeep(document, sel, useShadow).filter((el) => evwtIsVisible(el) && !evwtIsUserMessageElement(el));
+    for (const el of els) {
+      if (!totalSeen.has(el)) {
+        totalSeen.add(el);
+        const t = evwtExtractText(el, ignoreSelectors, waitingSelectors);
+        if (t) {
+          texts.push(t);
+          textLength += t.length;
+          lastText = t;
+        }
+      }
+      if (!isGeneric && !specificSeen.has(el)) {
+        specificSeen.add(el);
+      }
+    }
+  }
+
+  let inputFound = false;
+  let inputEmpty = true;
+  const findInput = (sels) => {
+    for (const sel of sels || []) {
+      const els = evwtQueryAllDeep(document, sel, useShadow);
+      for (const el of els) {
+        if (!evwtIsVisible(el)) continue;
+        if (el.disabled || el.readOnly) continue;
+        return el;
+      }
+    }
+    return null;
+  };
+  const inp = findInput(inputSelectors) || findInput(genericInputSelectors);
+  if (inp) {
+    inputFound = true;
+    const rawVal = evwtReadEditableValue(inp, useShadow);
+    inputEmpty = String(rawVal).trim().length === 0;
+  }
+
+  return {
+    specificCount: specificSeen.size,
+    totalCount: totalSeen.size,
+    lastText,
+    textLength,
+    allTexts: texts.slice(-10),
+    inputFound,
+    inputEmpty,
+  };
+`,
+) as (args: ChatStateArgs) => ChatStateSnapshot;
 
 export interface AuthScanField {
   id: string;

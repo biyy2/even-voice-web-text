@@ -21,7 +21,8 @@ import {
 } from '../src/api.js';
 import { G2HudController, MAX_RECORD_MS, type HudTimerApi } from '../src/hud.js';
 import { setLocale } from '../src/i18n/index.js';
-import { SiteSwitchCoordinator, type HistoryScope } from '../src/shared.js';
+import { HUD_MENU_IDS, QuietVoiceBoostSync, SiteSwitchCoordinator, type HistoryScope } from '../src/shared.js';
+import { AppStorage } from '../src/storage.js';
 
 afterEach(() => {
   setLocale('en');
@@ -117,7 +118,17 @@ function createFakeTimers(initialNow = 1_000_000): FakeTimerController {
 }
 
 interface HarnessOptions {
-  voicePromptImpl?: () => Promise<PromptResult>;
+  voicePromptImpl?: (
+    wav?: ArrayBuffer,
+    opts?: {
+      lang?: string;
+      mode?: string;
+      profile?: string;
+      sessionId?: string;
+      quietVoiceBoost?: boolean;
+      quietVoiceStt?: string;
+    },
+  ) => Promise<PromptResult>;
   getPromptProgressImpl?: (sessionId?: string) => Promise<PromptProgressResponse>;
   getHistoryImpl?: (limit?: number, opts?: { site?: string; sessionId?: string }) => Promise<{ items: HistoryItem[] }>;
   sessions?: SessionSummary[];
@@ -125,6 +136,10 @@ interface HarnessOptions {
   historyItems?: HistoryItem[];
   historyScope?: HistoryScope;
   getHistoryScope?: () => HistoryScope;
+  getQuietVoiceBoost?: () => boolean;
+  getQuietVoiceStt?: () => string;
+  onToggleQuietVoiceBoost?: () => Promise<boolean> | boolean | void;
+  hasConfig?: boolean;
   activeSiteUrl?: string;
   getActiveSiteUrl?: () => string;
   isConnected?: () => boolean;
@@ -209,11 +224,21 @@ function createMockHudHarness(opts: HarnessOptions = {}) {
   } as unknown as EvenAppBridge;
 
   const api = {
-    hasConfig: () => true,
-    voicePrompt: () => {
+    hasConfig: () => opts.hasConfig ?? true,
+    voicePrompt: (
+      wav?: ArrayBuffer,
+      vpOpts?: {
+        lang?: string;
+        mode?: string;
+        profile?: string;
+        sessionId?: string;
+        quietVoiceBoost?: boolean;
+      quietVoiceStt?: string;
+      },
+    ) => {
       voicePromptCalls += 1;
       return (
-        opts.voicePromptImpl?.() ??
+        opts.voicePromptImpl?.(wav, vpOpts) ??
         Promise.resolve({
           authRequired: false,
           transcript: 'Test Q',
@@ -254,6 +279,9 @@ function createMockHudHarness(opts: HarnessOptions = {}) {
       isConnected: opts.isConnected ?? (() => true),
       getPromptMode: opts.getPromptMode ?? (() => 'concise'),
       getWhisperLang: () => 'ko',
+      getQuietVoiceBoost: opts.getQuietVoiceBoost,
+      getQuietVoiceStt: opts.getQuietVoiceStt,
+      onToggleQuietVoiceBoost: opts.onToggleQuietVoiceBoost,
       getHistoryScope: opts.getHistoryScope ?? (() => opts.historyScope ?? 'all'),
       getShowSttTime: () => true,
       getActiveSiteUrl: opts.getActiveSiteUrl ?? (() => activeSiteUrl),
@@ -336,7 +364,7 @@ describe('G2HudController immediate question and empty-speech handling', () => {
 
     await harness.hud.mirrorBridgeStatus('sending', 'Sending prompt...', 650, '오늘 일정 알려줘');
     const duringThinking = harness.shownTexts[harness.shownTexts.length - 1] ?? '';
-    assert.ok(duringThinking.includes('생각 중... (STT: 0.7s)'), `expected Thinking header, got: ${duringThinking}`);
+    assert.ok(duringThinking.includes('| 생각 중 |'), `expected Thinking header, got: ${duringThinking}`);
     assert.ok(duringThinking.includes('Q: 오늘 일정 알려줘'), `expected immediate Q: line, got: ${duringThinking}`);
 
     await harness.hud.mirrorBridgeStatus('waiting', 'Waiting for reply...', 650);
@@ -389,7 +417,7 @@ describe('G2HudController immediate question and empty-speech handling', () => {
     await harness.emit({ textEvent: { eventType: 0 } } as EvenHubEvent);
 
     const lastScreen = harness.shownTexts[harness.shownTexts.length - 1] ?? '';
-    assert.ok(lastScreen.includes('Ready · STT: 0.3s'), `expected Ready header, got: ${lastScreen}`);
+    assert.ok(lastScreen.includes('| Ready |'), `expected Ready header, got: ${lastScreen}`);
     assert.ok(lastScreen.includes('No speech detected.'), `expected clean notice, got: ${lastScreen}`);
     assert.ok(!lastScreen.includes('Error:'), `must not show Error prefix: ${lastScreen}`);
     assert.ok(!lastScreen.includes('[BLANK_AUDIO]'), `must not show raw tag: ${lastScreen}`);
@@ -522,6 +550,7 @@ describe('G2HudController double-tap menu, Switch Site submenu, and per-site his
     assert.ok(menuScreen.includes('New Chat'));
     assert.ok(menuScreen.includes('Recent History'));
     assert.ok(menuScreen.includes('Switch Site'));
+    assert.ok(menuScreen.includes('Whisper: Off'));
     assert.ok(!menuScreen.includes('Toggle Concise'));
 
     // Scroll down to Recent History -> tap -> verifies site-filtered history
@@ -537,8 +566,7 @@ describe('G2HudController double-tap menu, Switch Site submenu, and per-site his
     assert.ok(backFromHistory.includes('New Chat'));
     assert.ok(backFromHistory.includes('> 2. Recent History'), `expected cursor on Recent History, got: ${backFromHistory}`);
 
-    // Scroll down twice to Switch Site -> tap -> opens submenu
-    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    // Scroll down once to Switch Site -> tap -> opens submenu
     await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
     await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
     const sitesScreen = harness.shownTexts[harness.shownTexts.length - 1] ?? '';
@@ -791,7 +819,7 @@ describe('G2HudController refreshHeader across HUD modes', () => {
 
     // busy/thinking (keeps Q: line)
     await harness.hud.mirrorBridgeStatus('sending', 'Sending...', 400, 'What is 2+2?');
-    assert.ok(last().includes('Full') && last().includes('Thinking') && last().includes('Q: What is 2+2?'));
+    assert.ok(last().includes('Full') && last().includes('Thinking') && last().includes('Q: What is 2+2?'), `expected Full thinking + Q: ${last()}`);
     promptMode = 'concise';
     await harness.hud.refreshHeader();
     assert.ok(
@@ -1098,7 +1126,7 @@ describe('v0.1.9 G2HudController waiting indicator and timer guards', () => {
 });
 
 describe('v0.2.0 G2HudController real-time streaming display', () => {
-  it('stops waiting timer immediately on first partial, throttles upgrades, skips unchanged, and shows tail page', async () => {
+  it('stops waiting timer immediately on first partial, stays on page 1 as pages grow, avoids redundant writes, and preserves manual paging', async () => {
     setLocale('en');
     const timers = createFakeTimers(100_000);
     let progressResp: PromptProgressResponse = { active: true, requestId: 1, seq: 0, text: '', done: false };
@@ -1125,15 +1153,18 @@ describe('v0.2.0 G2HudController real-time streaming display', () => {
     assert.equal(timers.activeIntervalCount(), 1);
     assert.ok(last().includes('A: waiting. 0s'));
 
-    // Next poll returns first partial text -> immediately stops waiting timer & upgrades HUD
-    const longPart1 = Array.from({ length: 16 }, (_, i) => `Line ${i + 1} first chunk`).join('\n');
-    progressResp = { active: true, requestId: 1, seq: 1, text: longPart1, done: false };
+    // Next poll returns first partial text (1 page) -> immediately stops waiting timer & shows page 1/1
+    const lines = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, idx) => `Line ${from + idx} chunk`).join('\n');
+    const part1Page = lines(1, 5);
+    progressResp = { active: true, requestId: 1, seq: 1, text: part1Page, done: false };
     timers.advanceBy(450);
     await harness.settle();
     assert.equal(timers.activeIntervalCount(), 0, 'waiting timer must stop immediately on first partial');
     assert.equal(harness.getCreatePageCount(), 1, 'streaming must not rebuild page');
-    assert.ok(last().includes('Line 16 first chunk'), `expected tail page, got: ${last()}`);
-    assert.equal(streamedToWebView[streamedToWebView.length - 1], longPart1);
+    assert.ok(last().includes('Line 1 chunk'), `expected page 1 content, got: ${last()}`);
+    assert.ok(last().endsWith('\n1/1'), `expected 1/1 indicator, got: ${last()}`);
+    assert.equal(streamedToWebView[streamedToWebView.length - 1], part1Page);
 
     // Unchanged partial must NOT trigger another upgrade write
     const countAfterPart1 = harness.shownTexts.length;
@@ -1141,35 +1172,168 @@ describe('v0.2.0 G2HudController real-time streaming display', () => {
     await harness.settle();
     assert.equal(harness.shownTexts.length, countAfterPart1);
 
-    // Rapid update within throttle window defers until throttle elapses
-    const longPart2 = `${longPart1}\nLine 17 arrived quickly`;
-    progressResp = { active: true, requestId: 1, seq: 2, text: longPart2, done: false };
-    timers.setNow(timers.now() + 100);
-    progressResp = { active: true, requestId: 1, seq: 2, text: longPart2, done: false };
+    // Grows to 2 pages -> stays on page 1, page indicator updates 1/1 -> 1/2
+    const part2Pages = lines(1, 8);
+    progressResp = { active: true, requestId: 1, seq: 2, text: part2Pages, done: false };
     timers.advanceBy(450);
     await harness.settle();
-    assert.ok(last().includes('Line 17 arrived quickly'));
+    assert.ok(last().includes('Line 1 chunk'), `must stay on page 1, got: ${last()}`);
+    assert.ok(!last().includes('Line 8 chunk'), `must not jump to tail page, got: ${last()}`);
+    assert.ok(last().endsWith('\n1/2'), `expected 1/2 indicator, got: ${last()}`);
 
-    // User scrolls up during streaming -> stops following tail until scrolling back to last page
-    const countBeforeScroll = harness.shownTexts.length;
+    // Appending text on page 2 without changing page 1 or total page count must NOT write HUD
+    const countBeforeSamePageCount = harness.shownTexts.length;
+    const part2PagesSameCount = lines(1, 10);
+    progressResp = { active: true, requestId: 1, seq: 3, text: part2PagesSameCount, done: false };
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.equal(harness.shownTexts.length, countBeforeSamePageCount, 'must skip redundant write when visible page and page count unchanged');
+
+    // Grows to 3 pages -> stays on page 1, page indicator updates 1/2 -> 1/3
+    const part3Pages = lines(1, 16);
+    progressResp = { active: true, requestId: 1, seq: 4, text: part3Pages, done: false };
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().includes('Line 1 chunk'), `must stay on page 1, got: ${last()}`);
+    assert.ok(last().endsWith('\n1/3'), `expected 1/3 indicator, got: ${last()}`);
+
+    // User manually pages to page 2/3 -> stays on page 2 even as page 4 arrives
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n2/3'), `expected 2/3 after next gesture, got: ${last()}`);
+
+    const part4Pages = lines(1, 22);
+    progressResp = { active: true, requestId: 1, seq: 5, text: part4Pages, done: false };
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().endsWith('\n2/4'), `expected to stay on page 2 with updated total 2/4, got: ${last()}`);
+
+    // User steps to last page (4/4) -> must NOT re-enable tail following when page 5 arrives
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n3/4'));
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n4/4'));
+
+    const part5Pages = lines(1, 29);
+    progressResp = { active: true, requestId: 1, seq: 6, text: part5Pages, done: false };
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().endsWith('\n4/5'), `reaching last page manually must not re-enable tail follow, got: ${last()}`);
+
+    // User steps back to page 1 (1/5) -> stays on page 1 when page 6 arrives
     await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT } } as EvenHubEvent);
-    assert.ok(harness.shownTexts.length > countBeforeScroll);
-    const scrolledUpScreen = last();
-    assert.ok(!scrolledUpScreen.includes('Line 17 arrived quickly'));
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT } } as EvenHubEvent);
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n1/5'));
 
-    const longPart3 = `${longPart2}\nLine 18 new tail`;
-    progressResp = { active: true, requestId: 1, seq: 3, text: longPart3, done: false };
+    const part6Pages = lines(1, 35);
+    progressResp = { active: true, requestId: 1, seq: 7, text: part6Pages, done: false };
     timers.advanceBy(450);
     await harness.settle();
-    assert.ok(!last().includes('Line 18 new tail'), 'manual scroll-back must stay paused off tail');
+    assert.ok(last().endsWith('\n1/6'), `returning to page 1 must stay on page 1, got: ${last()}`);
 
-    // Final answer stops poller and renders page 1/N
+    // Move to page 2 and verify final answer preserves page 2 even if mirrorBridgeStatus('done') arrives first
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n2/6'));
+    await harness.hud.mirrorBridgeStatus('done', 'Reply ready');
     await harness.hud.showAnswerPages([], {
       question: 'Explain streaming',
-      answer: longPart3,
+      answer: part6Pages,
     });
     assert.equal(timers.activeTimeoutCount(), 0, 'poller must stop on final answer');
-    assert.ok(last().includes('Line 1 first chunk'), `final answer must start on page 1, got: ${last()}`);
+    assert.ok(last().endsWith('\n2/6'), `final answer must preserve user page 2/6, got: ${last()}`);
+
+    harness.hud.dispose();
+  });
+
+  it('prevents queued throttled writes from overwriting a manually navigated page and clamps final page', async () => {
+    setLocale('en');
+    const timers = createFakeTimers(200_000);
+    const lines = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, idx) => `Line ${from + idx} item`).join('\n');
+    let progressResp: PromptProgressResponse = {
+      active: true,
+      requestId: 1,
+      seq: 1,
+      text: lines(1, 16), // 3 pages
+      done: false,
+    };
+
+    let blockNextUpgrade = false;
+    const blockedUpgrade: { release: (() => void) | null } = { release: null };
+    const harness = createMockHudHarness({
+      timers,
+      getSiteLabel: () => 'Claude',
+      progressPollMs: 450,
+      streamingThrottleMs: 450,
+      getPromptProgressImpl: async () => progressResp,
+      upgradeImpl: async () => {
+        if (blockNextUpgrade) {
+          blockNextUpgrade = false;
+          await new Promise<void>((resolve) => {
+            blockedUpgrade.release = resolve;
+          });
+        }
+        return true;
+      },
+    });
+    const last = () => harness.shownTexts[harness.shownTexts.length - 1] ?? '';
+
+    await harness.hud.init();
+    await harness.hud.mirrorBridgeStatus('sending', 'Sending...', 100, 'Throttle Q');
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().endsWith('\n1/3'));
+
+    // Schedule a throttled update within the 450ms window that grows to 4 pages, then manually page before timer fires
+    progressResp = { active: true, requestId: 1, seq: 2, text: lines(1, 22), done: false };
+    timers.setNow(timers.now() + 100);
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().endsWith('\n1/4'));
+
+    // Now block an in-flight upgrade so a throttled write queues behind it, then user navigates before the queued write executes
+    progressResp = { active: true, requestId: 1, seq: 3, text: lines(1, 29), done: false };
+    blockNextUpgrade = true;
+    timers.advanceBy(450); // triggers poll -> upgrade starts and blocks
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // While previous upgrade is blocked, user scrolls to page 2 -> queues after blocked upgrade and increments navSeq
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    blockedUpgrade.release?.();
+    await harness.settle();
+    assert.ok(last().endsWith('\n2/5'), `user navigation must win over blocked write, got: ${last()}`);
+
+    // Final answer is shorter (only 1 page) -> clamps safely to page 1/1
+    await harness.hud.showAnswerPages([], { question: 'Throttle Q', answer: 'Short final' });
+    assert.ok(last().endsWith('\n1/1'), `expected clamped 1/1, got: ${last()}`);
+
+    // New external prompt starts back on page 1
+    progressResp = { active: true, requestId: 2, seq: 1, text: lines(1, 16), done: false };
+    await harness.hud.beginExternalPromptWaiting('New external Q');
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().includes('Q: New external Q'));
+    assert.ok(last().endsWith('\n1/3'), `new external prompt must start at 1/3, got: ${last()}`);
+
+    // Navigate to page 2, then start a new voice prompt -> starts back at page 1
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n2/3'));
+    await harness.hud.mirrorBridgeStatus('transcribing', 'Transcribing...');
+    await harness.hud.mirrorBridgeStatus('sending', 'Sending...', 120, 'New voice Q');
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().includes('Q: New voice Q'));
+    assert.ok(last().endsWith('\n1/3'), `new voice prompt must start at 1/3, got: ${last()}`);
+
+    // New sending status arriving directly while previous stream is still active resets to page 1
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n2/3'));
+    await harness.hud.mirrorBridgeStatus('sending', 'Sending...', 130, 'Third Q');
+    timers.advanceBy(450);
+    await harness.settle();
+    assert.ok(last().includes('Q: Third Q'));
+    assert.ok(last().endsWith('\n1/3'), `new sending during active stream must reset to 1/3, got: ${last()}`);
 
     harness.hud.dispose();
   });
@@ -1344,15 +1508,16 @@ describe('v0.2.0 follow-up: startup question screen and OS contextual menu', () 
     assert.equal(harness.startupPages.length, 1);
     const startupContent = harness.startupPages[0]?.textObject?.[0]?.content ?? '';
     assert.ok(startupContent.startsWith('Perplexity | '), `unexpected startup screen: ${startupContent}`);
+    assert.ok(startupContent.includes('속삭임: 꺼짐'), `expected whisper status on startup header: ${startupContent}`);
     assert.ok(!startupContent.includes('1. 새 대화'), `startup must not show in-HUD menu: ${startupContent}`);
     assert.ok(!startupContent.includes('2. 최근 기록'), `startup must not show in-HUD menu: ${startupContent}`);
     assert.ok(!startupContent.includes('3. 사이트 전환'), `startup must not show in-HUD menu: ${startupContent}`);
 
     const menuItems = harness.startupPages[0]?.menuObject?.menuItems ?? [];
-    assert.equal(menuItems.length, 3);
+    assert.equal(menuItems.length, 4);
     assert.deepEqual(
       menuItems.map((m) => m.itemID),
-      [1, 2, 3],
+      [1, 2, 3, 4],
     );
     for (const item of menuItems) {
       assert.ok(Buffer.byteLength(item.itemName ?? '', 'utf8') <= 32, `item exceeds 32 UTF-8 bytes: ${item.itemName}`);
@@ -1604,5 +1769,342 @@ describe('v0.2.0 follow-up: startup question screen and OS contextual menu', () 
     assert.equal(harness.rebuiltPages[2]?.menuObject?.menuItems?.[1]?.itemName, '최근 기록 (전체)');
 
     harness.hud.dispose();
+  });
+
+  it('forwards getQuietVoiceBoost dynamically to api.voicePrompt per recording', async () => {
+    let boost = false;
+    const seenBoostFlags: Array<boolean | undefined> = [];
+    const seenSttFlags: Array<string | undefined> = [];
+    const harness = createMockHudHarness({
+      getQuietVoiceBoost: () => boost,
+      voicePromptImpl: async (_wav, opts) => {
+        seenBoostFlags.push(opts?.quietVoiceBoost);
+        return {
+          authRequired: false,
+          transcript: 'Q',
+          answer: 'A',
+          pages: ['A\n1/1'],
+          sources: null,
+          profile: 'chatgpt',
+        };
+      },
+    });
+    await harness.hud.init();
+
+    // First recording: boost OFF
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400) } } as EvenHubEvent);
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+    await harness.settle();
+
+    // Flip boost ON for second recording
+    boost = true;
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400) } } as EvenHubEvent);
+    await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+    await harness.settle();
+
+    assert.deepEqual(seenBoostFlags, [false, true]);
+    harness.hud.dispose();
+  });
+});
+
+describe('G2 Whisper mode controls, two-way sync, and reading-position preservation', () => {
+  function createSyncedWhisperHarness(opts: {
+    hasConfig?: boolean;
+    timers?: HudTimerApi;
+    progressPollMs?: number;
+    streamingThrottleMs?: number;
+    getPromptProgressImpl?: (sessionId?: string) => Promise<PromptProgressResponse>;
+    voicePromptImpl?: HarnessOptions['voicePromptImpl'];
+  } = {}) {
+    const store = new Map<string, string>();
+    const storage = new AppStorage();
+    storage.attachBridge({
+      getLocalStorage: async (k: string) => store.get(k) ?? '',
+      setLocalStorage: async (k: string, v: string) => {
+        store.set(k, v);
+      },
+    } as never);
+
+    let cfg = {
+      bridgeUrl: 'http://127.0.0.1:8788',
+      token: 'TEST_TOKEN',
+      rememberToken: true,
+      promptMode: 'concise' as const,
+      whisperLang: 'en',
+      quietVoiceBoost: false,
+      quietVoiceStt: 'elevenlabs' as const,
+      confirmBeforeSend: false,
+      historyLimit: 20,
+      historyScope: 'all' as const,
+    };
+    const webViewCheckbox = { checked: false };
+    const seenBoostFlags: Array<boolean | undefined> = [];
+    const seenSttFlags: Array<string | undefined> = [];
+
+    let sync!: QuietVoiceBoostSync;
+    const harness = createMockHudHarness({
+      hasConfig: opts.hasConfig,
+      timers: opts.timers,
+      progressPollMs: opts.progressPollMs,
+      streamingThrottleMs: opts.streamingThrottleMs,
+      getPromptProgressImpl: opts.getPromptProgressImpl,
+      getSiteLabel: () => 'Claude',
+      getQuietVoiceBoost: () => cfg.quietVoiceBoost,
+      getQuietVoiceStt: () => cfg.quietVoiceStt,
+      onToggleQuietVoiceBoost: () => sync.toggleFromHud(),
+      voicePromptImpl:
+        opts.voicePromptImpl ??
+        (async (_wav, vpOpts) => {
+          seenBoostFlags.push(vpOpts?.quietVoiceBoost);
+          seenSttFlags.push(vpOpts?.quietVoiceStt);
+          return {
+            authRequired: false,
+            transcript: 'Q',
+            answer: 'A',
+            pages: ['A\n1/1'],
+            sources: null,
+            profile: 'claude',
+          };
+        }),
+    });
+
+    sync = new QuietVoiceBoostSync({
+      getEnabled: () => cfg.quietVoiceBoost,
+      setEnabled: (next) => {
+        cfg = { ...cfg, quietVoiceBoost: next };
+      },
+      syncWebViewToggle: (next) => {
+        webViewCheckbox.checked = next;
+      },
+      saveLocalConfig: () => storage.saveConfig(cfg),
+      refreshHud: () => harness.hud.refreshForQuietVoiceBoost(),
+    });
+
+    const recordAndSend = async () => {
+      await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+      await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400) } } as EvenHubEvent);
+      await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+      await harness.settle();
+    };
+
+    return {
+      harness,
+      store,
+      storage,
+      sync,
+      webViewCheckbox,
+      seenBoostFlags,
+      seenSttFlags,
+      getEnabled: () => cfg.quietVoiceBoost,
+      recordAndSend,
+    };
+  }
+
+  it('syncs OS menu, in-app menu, WebView toggle, AppStorage, and voicePrompt in both directions', async () => {
+    setLocale('en');
+    const ctx = createSyncedWhisperHarness();
+    const last = () => ctx.harness.shownTexts[ctx.harness.shownTexts.length - 1] ?? '';
+
+    await ctx.harness.hud.init();
+    const startupContent = ctx.harness.startupPages[0]?.textObject?.[0]?.content ?? '';
+    const startupMenu = ctx.harness.startupPages[0]?.menuObject?.menuItems ?? [];
+    assert.ok(startupContent.endsWith(' | Whisper: off'), startupContent);
+    assert.ok(!startupContent.includes('\n'));
+    assert.equal(startupMenu.length, 4);
+    assert.equal(startupMenu[3]?.itemID, HUD_MENU_IDS.TOGGLE_WHISPER);
+    assert.equal(startupMenu[3]?.itemName, 'Whisper: Off');
+
+    // 1) OS menu click -> ON (1 rebuild, no extra display writes)
+    await ctx.harness.emit({ menuItemClickEvent: { itemID: HUD_MENU_IDS.TOGGLE_WHISPER } } as EvenHubEvent);
+    assert.equal(ctx.getEnabled(), true);
+    assert.equal(ctx.webViewCheckbox.checked, true);
+    assert.equal(ctx.store.get('evwt_quiet_voice_boost'), '1');
+    assert.equal((await ctx.storage.loadConfig()).quietVoiceBoost, true);
+    assert.equal(ctx.harness.getRebuildPageCount(), 1);
+    assert.equal(ctx.harness.shownTexts.length, 1);
+    assert.ok(last().endsWith(' | Whisper: on'), last());
+    assert.ok(!last().includes('\n'));
+    assert.equal(ctx.harness.rebuiltPages[0]?.menuObject?.menuItems?.[3]?.itemName, 'Whisper: On');
+
+    // Next voice prompt sends boost=true
+    await ctx.recordAndSend();
+    assert.deepEqual(ctx.seenBoostFlags, [true]);
+    assert.deepEqual(ctx.seenSttFlags, ['elevenlabs']);
+
+    // 2) In-app rendered menu toggle -> OFF (returns to main HUD, 1 rebuild)
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } } as EvenHubEvent);
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().includes('> 4. Whisper: On'), last());
+
+    const rebuildsBeforeInApp = ctx.harness.getRebuildPageCount();
+    const writesBeforeInApp = ctx.harness.shownTexts.length;
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+    assert.equal(ctx.getEnabled(), false);
+    assert.equal(ctx.webViewCheckbox.checked, false);
+    assert.equal(ctx.store.get('evwt_quiet_voice_boost'), '0');
+    assert.equal((await ctx.storage.loadConfig()).quietVoiceBoost, false);
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeInApp + 1);
+    assert.equal(ctx.harness.shownTexts.length, writesBeforeInApp + 1);
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: off'), last());
+    assert.equal(
+      ctx.harness.rebuiltPages[ctx.harness.rebuiltPages.length - 1]?.menuObject?.menuItems?.[3]?.itemName,
+      'Whisper: Off',
+    );
+
+    // Next voice prompt sends boost=false
+    await ctx.recordAndSend();
+    assert.deepEqual(ctx.seenBoostFlags, [true, false]);
+
+    // 3) WebView toggle -> ON (1 rebuild, no redundant write on same value)
+    const rebuildsBeforeWebOn = ctx.harness.getRebuildPageCount();
+    const writesBeforeWebOn = ctx.harness.shownTexts.length;
+    await ctx.sync.setFromWebView(true);
+    assert.equal(ctx.getEnabled(), true);
+    assert.equal(ctx.webViewCheckbox.checked, true);
+    assert.equal((await ctx.storage.loadConfig()).quietVoiceBoost, true);
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeWebOn + 1);
+    assert.equal(ctx.harness.shownTexts.length, writesBeforeWebOn + 1);
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: on'), last());
+    assert.equal(
+      ctx.harness.rebuiltPages[ctx.harness.rebuiltPages.length - 1]?.menuObject?.menuItems?.[3]?.itemName,
+      'Whisper: On',
+    );
+
+    await ctx.sync.setFromWebView(true);
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeWebOn + 1);
+    assert.equal(ctx.harness.shownTexts.length, writesBeforeWebOn + 1);
+
+    await ctx.recordAndSend();
+    assert.deepEqual(ctx.seenBoostFlags, [true, false, true]);
+
+    // 4) WebView toggle -> OFF while G2 is in menu mode updates menu item in place
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } } as EvenHubEvent);
+    assert.ok(last().includes('4. Whisper: On'), last());
+    const rebuildsBeforeMenuSync = ctx.harness.getRebuildPageCount();
+    await ctx.sync.setFromWebView(false);
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeMenuSync + 1);
+    assert.ok(last().includes('4. Whisper: Off'), last());
+    assert.ok(last().includes('Menu | Tap:Select | 2x:Back'), last());
+    assert.equal(
+      ctx.harness.rebuiltPages[ctx.harness.rebuiltPages.length - 1]?.menuObject?.menuItems?.[3]?.itemName,
+      'Whisper: Off',
+    );
+
+    ctx.harness.hud.dispose();
+  });
+
+  it('preserves answer page and busy streaming page without excessive updates or rebuilds during busy', async () => {
+    setLocale('en');
+    const timers = createFakeTimers(50_000);
+    const lines = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, idx) => `Line ${from + idx} content`).join('\n');
+    const progressResp: PromptProgressResponse = {
+      active: true,
+      requestId: 1,
+      seq: 1,
+      text: lines(1, 16), // 3 pages
+      done: false,
+    };
+
+    const ctx = createSyncedWhisperHarness({
+      timers,
+      progressPollMs: 450,
+      streamingThrottleMs: 450,
+      getPromptProgressImpl: async () => progressResp,
+    });
+    const last = () => ctx.harness.shownTexts[ctx.harness.shownTexts.length - 1] ?? '';
+
+    await ctx.harness.hud.init();
+
+    // Multi-page answer: move to page 2/3
+    await ctx.harness.hud.showAnswerPages(['Page one\n1/3', 'Page two\n2/3', 'Page three\n3/3']);
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: off'));
+    assert.ok(last().endsWith('\n2/3'), last());
+
+    // Toggle via OS menu -> stays on page 2/3, 1 rebuild
+    let r = ctx.harness.getRebuildPageCount();
+    let w = ctx.harness.shownTexts.length;
+    await ctx.harness.emit({ menuItemClickEvent: { itemID: HUD_MENU_IDS.TOGGLE_WHISPER } } as EvenHubEvent);
+    assert.equal(ctx.harness.getRebuildPageCount(), r + 1);
+    assert.equal(ctx.harness.shownTexts.length, w + 1);
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: on'), last());
+    assert.ok(last().includes('Page two') && last().endsWith('\n2/3'), last());
+
+    // Toggle via WebView -> stays on page 2/3, 1 rebuild
+    r = ctx.harness.getRebuildPageCount();
+    w = ctx.harness.shownTexts.length;
+    await ctx.sync.setFromWebView(false);
+    assert.equal(ctx.harness.getRebuildPageCount(), r + 1);
+    assert.equal(ctx.harness.shownTexts.length, w + 1);
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: off'), last());
+    assert.ok(last().includes('Page two') && last().endsWith('\n2/3'), last());
+
+    // Toggle via in-app menu -> returns to page 2/3, 1 rebuild
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } } as EvenHubEvent);
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    r = ctx.harness.getRebuildPageCount();
+    w = ctx.harness.shownTexts.length;
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
+    assert.equal(ctx.harness.getRebuildPageCount(), r + 1);
+    assert.equal(ctx.harness.shownTexts.length, w + 1);
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: on'), last());
+    assert.ok(last().includes('Page two') && last().endsWith('\n2/3'), last());
+
+    // Busy streaming: navigate to page 2/3, toggle via WebView and OS menu -> 0 rebuilds during busy, page 2/3 preserved
+    await ctx.harness.hud.mirrorBridgeStatus('sending', 'Sending...', 100, 'Stream Q');
+    timers.advanceBy(450);
+    await ctx.harness.settle();
+    assert.ok(last().endsWith('\n1/3'), last());
+    await ctx.harness.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } } as EvenHubEvent);
+    assert.ok(last().endsWith('\n2/3'), last());
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: on'), last());
+
+    const rebuildsBeforeBusy = ctx.harness.getRebuildPageCount();
+    await ctx.sync.setFromWebView(false);
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeBusy, 'must not rebuild during busy');
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: off'), last());
+    assert.ok(last().endsWith('\n2/3'), last());
+
+    await ctx.harness.emit({ menuItemClickEvent: { itemID: HUD_MENU_IDS.TOGGLE_WHISPER } } as EvenHubEvent);
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeBusy, 'must not rebuild during busy');
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: on'), last());
+    assert.ok(last().endsWith('\n2/3'), last());
+
+    // Once streaming completes with a final answer, OS menu signature is still in sync (or rebuilds once if changed)
+    await ctx.sync.setFromWebView(false);
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeBusy);
+    await ctx.harness.hud.showAnswerPages([], { question: 'Stream Q', answer: lines(1, 16) });
+    assert.equal(ctx.harness.getRebuildPageCount(), rebuildsBeforeBusy + 1);
+    assert.equal(
+      ctx.harness.rebuiltPages[ctx.harness.rebuiltPages.length - 1]?.menuObject?.menuItems?.[3]?.itemName,
+      'Whisper: Off',
+    );
+    assert.ok(last().split('\n')[0]!.endsWith(' | Whisper: off'), last());
+    assert.ok(last().endsWith('\n2/3'), last());
+
+    ctx.harness.hud.dispose();
+  });
+
+  it('toggles Whisper mode via OS menu even when offline (!api.hasConfig())', async () => {
+    setLocale('en');
+    const ctx = createSyncedWhisperHarness({ hasConfig: false });
+    const last = () => ctx.harness.shownTexts[ctx.harness.shownTexts.length - 1] ?? '';
+
+    await ctx.harness.hud.init();
+    await ctx.harness.emit({ menuItemClickEvent: { itemID: HUD_MENU_IDS.TOGGLE_WHISPER } } as EvenHubEvent);
+    assert.equal(ctx.getEnabled(), true);
+    assert.equal(ctx.webViewCheckbox.checked, true);
+    assert.equal((await ctx.storage.loadConfig()).quietVoiceBoost, true);
+    assert.ok(last().endsWith(' | Whisper: on'), last());
+    assert.equal(ctx.harness.rebuiltPages[0]?.menuObject?.menuItems?.[3]?.itemName, 'Whisper: On');
+
+    ctx.harness.hud.dispose();
   });
 });

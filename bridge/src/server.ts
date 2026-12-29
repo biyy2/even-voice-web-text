@@ -8,6 +8,10 @@ import {
   ALLOWED_REMOTE_KEYS,
   BrowserController,
   MAX_SESSIONS,
+  PromptCancelledError,
+  PromptPageNotReadyError,
+  PromptSubmitFailedError,
+  PromptTimeoutError,
   SessionNotFoundError,
   type AuthState,
   type BridgePhase,
@@ -28,6 +32,7 @@ import {
   type SiteProfile,
 } from './profiles.js';
 import { PromptProgressTracker } from './prompt-progress.js';
+import { processQuietVoiceWav } from './quiet-voice.js';
 import {
   SettingsStore,
   SettingsValidationError,
@@ -35,14 +40,17 @@ import {
   type BridgeSettingsPatch,
 } from './settings.js';
 import {
-  CLOUD_STT_TIMEOUT_MS,
+  ClovaSttAdapter,
   createSttAdapter,
+  ElevenLabsSttAdapter,
   GeminiSttAdapter,
   GroqSttAdapter,
   isEmptyTranscriptError,
   OpenAiSttAdapter,
   resolveVoiceLang,
   sanitizeSttTranscript,
+  SttAbortedError,
+  SttNoResponseError,
   type SttAdapter,
 } from './stt.js';
 import {
@@ -63,6 +71,22 @@ export interface BridgeServerOptions {
   keepAliveClock?: KeepAliveClock;
   sttFetch?: typeof fetch;
   navigationTimeoutMs?: number;
+  sseDisconnectGraceMs?: number;
+  promptClientIdleAbortMs?: number;
+  promptCancelWaitMs?: number;
+}
+
+interface ActivePromptRun {
+  gen: number;
+  sessionId: string | null;
+  progressReqId: number;
+  controller: AbortController;
+  donePromise: Promise<void>;
+  resolveDone: () => void;
+  usedProgressPolling: boolean;
+  lastProgressPollAt: number;
+  idleTimer: ReturnType<typeof setInterval> | null;
+  abortedReason: string | null;
 }
 
 export interface SessionSummary {
@@ -114,10 +138,10 @@ function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): vo
   const origin = req.headers.origin;
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Authorization, Content-Type, If-None-Match, X-Evwt-Lang, X-Evwt-Mode, X-Evwt-Profile, X-Evwt-Session',
+    'Authorization, Content-Type, If-None-Match, X-Evwt-Lang, X-Evwt-Mode, X-Evwt-Profile, X-Evwt-Session, X-Evwt-Boost',
   );
   res.setHeader('Access-Control-Expose-Headers', 'ETag');
   res.setHeader('Access-Control-Max-Age', '86400');
@@ -208,6 +232,48 @@ export function formatPromptText(
   return parts.join('\n\n');
 }
 
+export function resolveVoiceBoost(
+  queryParam: string | null,
+  headerParam: string | string[] | undefined,
+  savedDefault: boolean,
+): boolean {
+  const parseFlag = (raw: string | string[] | null | undefined): boolean | null => {
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof val !== 'string') return null;
+    const lower = val.trim().toLowerCase();
+    if (lower === '1' || lower === 'true') return true;
+    if (lower === '0' || lower === 'false') return false;
+    return null;
+  };
+  const fromQuery = parseFlag(queryParam);
+  if (fromQuery !== null) return fromQuery;
+  const fromHeader = parseFlag(headerParam);
+  if (fromHeader !== null) return fromHeader;
+  return savedDefault;
+}
+
+export const VOICE_STT_PROVIDERS: readonly SttProvider[] = [
+  'local',
+  'gemini',
+  'openai',
+  'groq',
+  'elevenlabs',
+  'clova',
+];
+
+export type VoiceSttChoice =
+  | { kind: 'none' }
+  | { kind: 'override'; provider: SttProvider }
+  | { kind: 'invalid' };
+
+/** Per-request whisper-mode STT override. Only applies when boost is enabled and boostStt is present. */
+export function resolveVoiceSttOverride(boostEnabled: boolean, raw: string | null | undefined): VoiceSttChoice {
+  if (!boostEnabled || raw === null || raw === undefined) return { kind: 'none' };
+  const v = raw.trim().toLowerCase();
+  const found = VOICE_STT_PROVIDERS.find((p) => p === v);
+  return found ? { kind: 'override', provider: found } : { kind: 'invalid' };
+}
+
 function resolveSessionIdParam(
   req: http.IncomingMessage,
   reqUrl: URL,
@@ -240,28 +306,59 @@ export async function createBridgeServer(
   const tempDir = path.join(config.dataDir, 'tmp');
   fs.mkdirSync(tempDir, { recursive: true });
 
-  const resolveActiveStt = (): { provider: SttProvider; model: string; adapter: SttAdapter } => {
-    const s = settings.get();
+  const resolveActiveStt = (
+    providerOverride?: SttProvider,
+  ): { provider: SttProvider; model: string; adapter: SttAdapter } => {
+    const s = { ...settings.get() };
+    if (providerOverride) s.sttProvider = providerOverride;
     const secrets = settings.getSttSecrets();
+    const cloudTimeoutMs = config.sttTimeoutMs;
     if (s.sttProvider === 'gemini') {
       return {
         provider: 'gemini',
         model: s.geminiSttModel,
-        adapter: new GeminiSttAdapter(s.geminiSttModel, secrets.geminiApiKey, CLOUD_STT_TIMEOUT_MS, opts?.sttFetch),
+        adapter: new GeminiSttAdapter(s.geminiSttModel, secrets.geminiApiKey, cloudTimeoutMs, opts?.sttFetch),
       };
     }
     if (s.sttProvider === 'openai') {
       return {
         provider: 'openai',
         model: s.openaiSttModel,
-        adapter: new OpenAiSttAdapter(s.openaiSttModel, secrets.openaiApiKey, CLOUD_STT_TIMEOUT_MS, opts?.sttFetch),
+        adapter: new OpenAiSttAdapter(s.openaiSttModel, secrets.openaiApiKey, cloudTimeoutMs, opts?.sttFetch),
       };
     }
     if (s.sttProvider === 'groq') {
       return {
         provider: 'groq',
         model: s.groqSttModel,
-        adapter: new GroqSttAdapter(s.groqSttModel, secrets.groqApiKey, CLOUD_STT_TIMEOUT_MS, opts?.sttFetch),
+        adapter: new GroqSttAdapter(s.groqSttModel, secrets.groqApiKey, cloudTimeoutMs, opts?.sttFetch),
+      };
+    }
+    if (s.sttProvider === 'elevenlabs') {
+      return {
+        provider: 'elevenlabs',
+        model: s.elevenlabsSttModel,
+        adapter: new ElevenLabsSttAdapter(
+          s.elevenlabsSttModel,
+          secrets.elevenlabsApiKey,
+          cloudTimeoutMs,
+          opts?.sttFetch,
+        ),
+      };
+    }
+    if (s.sttProvider === 'clova') {
+      return {
+        provider: 'clova',
+        model: '',
+        adapter: new ClovaSttAdapter({
+          speechSecretKey: secrets.clovaSpeechSecretKey,
+          speechInvokeUrl: s.clovaSpeechInvokeUrl,
+          boostings: s.clovaBoostings,
+          csrClientId: secrets.clovaCsrClientId,
+          csrClientSecret: secrets.clovaCsrClientSecret,
+          timeoutMs: cloudTimeoutMs,
+          fetchImpl: opts?.sttFetch,
+        }),
       };
     }
     return {
@@ -283,6 +380,12 @@ export async function createBridgeServer(
   let currentMessage = 'Ready';
   let currentAuth: AuthState = { required: false, kind: null, fields: [] };
   let promptBusy = false;
+  let promptGenSeq = 0;
+  let activePrompt: ActivePromptRun | null = null;
+  let sseDisconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  const sseDisconnectGraceMs = opts?.sseDisconnectGraceMs ?? 5_000;
+  const promptClientIdleAbortMs = opts?.promptClientIdleAbortMs ?? config.promptClientIdleAbortMs;
+  const promptCancelWaitMs = opts?.promptCancelWaitMs ?? 3_000;
   let activeBrowserOps = 0;
   let keepAliveInFlight: Promise<string> | null = null;
   let lastSttDurationMs: number | null = null;
@@ -295,9 +398,148 @@ export async function createBridgeServer(
   let startupRestorePromise: Promise<void> | null = null;
 
   const isUserBusy = () => promptBusy || activeBrowserOps > 0 || browser.hasAnyBusySession();
-  const waitForKeepAlive = async (): Promise<void> => {
-    if (keepAliveInFlight) {
-      await keepAliveInFlight.catch(() => {});
+  const clearSseDisconnectGraceTimer = () => {
+    if (sseDisconnectGraceTimer !== null) {
+      clearTimeout(sseDisconnectGraceTimer);
+      sseDisconnectGraceTimer = null;
+    }
+  };
+
+  const abortActivePrompt = async (
+    reason: string,
+    abortOpts?: { sessionId?: string | null; gen?: number; waitMs?: number },
+  ): Promise<boolean> => {
+    const target = activePrompt;
+    if (!target) return false;
+    if (abortOpts?.gen !== undefined && target.gen !== abortOpts.gen) return false;
+    if (abortOpts?.sessionId && target.sessionId && target.sessionId !== abortOpts.sessionId) return false;
+    if (target.idleTimer !== null) {
+      clearInterval(target.idleTimer);
+      target.idleTimer = null;
+    }
+    if (!target.abortedReason) {
+      target.abortedReason = reason;
+      logger.debug('Aborting in-flight prompt', {
+        gen: target.gen,
+        sessionId: target.sessionId,
+        reason,
+      });
+      target.controller.abort(new PromptCancelledError(reason));
+      promptProgress.finish(target.progressReqId, { phase: 'error', clearText: true });
+    }
+    const waitMs = abortOpts?.waitMs ?? promptCancelWaitMs;
+    if (waitMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        target.donePromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+            timer.unref();
+          }
+        }),
+      ]).finally(() => {
+        if (timer !== null) clearTimeout(timer);
+      });
+    }
+    return true;
+  };
+
+  const beginPromptRun = async (
+    sessionId: string | null,
+    initialPhase: BridgePhase,
+  ): Promise<ActivePromptRun> => {
+    if (activePrompt) {
+      await abortActivePrompt('superseded', { waitMs: promptCancelWaitMs });
+    }
+    const gen = ++promptGenSeq;
+    const controller = new AbortController();
+    const progressReqId = promptProgress.begin(sessionId, initialPhase);
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const run: ActivePromptRun = {
+      gen,
+      sessionId,
+      progressReqId,
+      controller,
+      donePromise,
+      resolveDone,
+      usedProgressPolling: false,
+      lastProgressPollAt: Date.now(),
+      idleTimer: null,
+      abortedReason: null,
+    };
+    const pollCheckMs = Math.min(250, Math.max(25, Math.floor(promptClientIdleAbortMs / 4)));
+    run.idleTimer = setInterval(() => {
+      if (activePrompt?.gen !== run.gen || run.controller.signal.aborted) {
+        if (run.idleTimer !== null) {
+          clearInterval(run.idleTimer);
+          run.idleTimer = null;
+        }
+        return;
+      }
+      if (run.usedProgressPolling && Date.now() - run.lastProgressPollAt >= promptClientIdleAbortMs) {
+        void abortActivePrompt('client_poll_idle', { gen: run.gen, waitMs: 0 });
+      }
+    }, pollCheckMs);
+    if (typeof run.idleTimer === 'object' && run.idleTimer !== null && 'unref' in run.idleTimer && typeof run.idleTimer.unref === 'function') {
+      run.idleTimer.unref();
+    }
+    activePrompt = run;
+    promptBusy = true;
+    return run;
+  };
+
+  const endPromptRun = (run: ActivePromptRun): void => {
+    if (run.idleTimer !== null) {
+      clearInterval(run.idleTimer);
+      run.idleTimer = null;
+    }
+    if (activePrompt?.gen === run.gen) {
+      activePrompt = null;
+      promptBusy = false;
+      currentPromptTranscript = null;
+      currentVoiceStt = null;
+    }
+    run.resolveDone();
+  };
+
+  const isRunCurrent = (run: ActivePromptRun): boolean =>
+    activePrompt?.gen === run.gen && !run.controller.signal.aborted;
+
+  const waitForKeepAlive = async (maxWaitMs = 5_000, signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted) {
+      throw new PromptCancelledError();
+    }
+    const task = keepAliveInFlight;
+    if (!task) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => {
+      rejectAbort?.(new PromptCancelledError());
+    };
+    let rejectAbort: ((err: Error) => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      rejectAbort = reject;
+    });
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      await Promise.race([
+        task.catch(() => {}),
+        abortPromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, maxWaitMs);
+          if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+            timer.unref();
+          }
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
     }
   };
 
@@ -354,7 +596,11 @@ export async function createBridgeServer(
   const sseClients = new Set<http.ServerResponse>();
   const authFailures = new Map<string, RateLimitEntry>();
 
-  function emitPhase(phase: BridgePhase, message: string): void {
+  function emitPhase(
+    phase: BridgePhase,
+    message: string,
+    extra?: { code?: string; sttProvider?: SttProvider },
+  ): void {
     currentPhase = phase;
     currentMessage = message;
     const payloadObj: Record<string, unknown> = {
@@ -363,6 +609,12 @@ export async function createBridgeServer(
       activeSessionId: browser.getActiveSessionId(),
       ts: new Date().toISOString(),
     };
+    if (extra?.code) {
+      payloadObj.code = extra.code;
+    }
+    if (extra?.sttProvider) {
+      payloadObj.sttProvider = extra.sttProvider;
+    }
     if (currentVoiceStt) {
       payloadObj.sttDurationMs = currentVoiceStt.durationMs;
       payloadObj.sttProvider = currentVoiceStt.provider;
@@ -671,36 +923,88 @@ export async function createBridgeServer(
 
   async function runPromptPipeline(
     transcript: string,
-    opts: { mode?: string; profileOverride?: string; sessionId?: string; existingProgressReqId?: number },
+    run: ActivePromptRun,
+    opts: { mode?: string; profileOverride?: string; sessionId?: string },
   ) {
-    if (promptBusy) {
-      throw new Error('Another prompt is currently in progress');
+    const signal = run.controller.signal;
+    if (signal.aborted || activePrompt?.gen !== run.gen) {
+      throw new PromptCancelledError();
     }
-    promptBusy = true;
     currentPromptTranscript = transcript;
-    const initialSessionId = opts.sessionId ?? browser.getActiveSessionId() ?? null;
-    const progressReqId =
-      opts.existingProgressReqId ?? promptProgress.begin(initialSessionId, 'sending');
+    const progressReqId = run.progressReqId;
     let progressFinished = false;
+    const presubmitTimeoutMs = config.promptPresubmitTimeoutMs;
+    const presubmitDeadline = Date.now() + presubmitTimeoutMs;
+    const assertCurrent = () => {
+      if (signal.aborted || activePrompt?.gen !== run.gen) {
+        throw new PromptCancelledError();
+      }
+    };
+    const raceAbort = async <T>(promise: Promise<T>, timeoutMs: number, stage: string): Promise<T> => {
+      assertCurrent();
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let rejectAbort: ((err: Error) => void) | null = null;
+      const onAbort = () => rejectAbort?.(new PromptCancelledError());
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<never>((_resolve, reject) => {
+            rejectAbort = reject;
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new PromptTimeoutError('presubmit', stage, presubmitTimeoutMs)),
+              Math.max(10, timeoutMs),
+            );
+            if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+              timer.unref();
+            }
+          }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
     try {
-      const info = await browser.getPageInfo(opts.sessionId);
+      const pageInfoBudget = presubmitDeadline - Date.now();
+      if (pageInfoBudget <= 0) {
+        throw new PromptTimeoutError('presubmit', 'checking page status', presubmitTimeoutMs);
+      }
+      const info = await raceAbort(browser.getPageInfo(opts.sessionId), pageInfoBudget, 'checking page status');
+      assertCurrent();
       const profileName = opts.profileOverride || selectedProfileName;
       const profile = selectProfileForUrls(info.url, info.requestedUrl, profileName);
       const targetSessionId = info.sessionId ?? opts.sessionId ?? undefined;
+      run.sessionId = targetSessionId ?? null;
       promptProgress.setSessionId(progressReqId, targetSessionId ?? null);
       promptProgress.setPhase(progressReqId, 'sending');
 
-      const auth = await browser.scanAuth(profile, targetSessionId, {
-        pauseOnCloudflareChallenge: false,
-      });
+      const authBudget = presubmitDeadline - Date.now();
+      if (authBudget <= 0) {
+        throw new PromptTimeoutError('presubmit', 'checking authentication state', presubmitTimeoutMs);
+      }
+      const auth = await raceAbort(
+        browser.scanAuth(profile, targetSessionId, {
+          pauseOnCloudflareChallenge: false,
+          timeoutMs: Math.max(100, authBudget),
+        }),
+        Math.max(100, authBudget),
+        'checking authentication state',
+      );
+      assertCurrent();
       if (!targetSessionId || targetSessionId === browser.getActiveSessionId()) {
         currentAuth = auth;
       }
       if (auth.required) {
         promptProgress.finish(progressReqId, { phase: 'auth_required', clearText: true });
         progressFinished = true;
-        currentPromptTranscript = null;
-        emitPhase('auth_required', auth.kind === 'captcha' ? 'CAPTCHA required on PC' : 'Auth required on phone');
+        if (isRunCurrent(run)) {
+          currentPromptTranscript = null;
+          emitPhase('auth_required', auth.kind === 'captcha' ? 'CAPTCHA required on PC' : 'Auth required on phone');
+        }
         return {
           authRequired: true,
           auth,
@@ -713,23 +1017,31 @@ export async function createBridgeServer(
           siteLabel: resolveDisplayLabel(profile, info.url, info.requestedUrl),
         };
       }
+      if (Date.now() >= presubmitDeadline) {
+        throw new PromptTimeoutError('presubmit', 'checking page status', presubmitTimeoutMs);
+      }
 
       const finalPrompt = formatPrompt(transcript, opts.mode);
       const rawReply = await browser.sendPromptAndWait(
         finalPrompt,
         profile,
         (phase, msg) => {
+          if (!isRunCurrent(run)) return;
           emitPhase(phase, msg);
           promptProgress.setPhase(progressReqId, phase);
         },
         targetSessionId,
         (partialText) => {
+          if (!isRunCurrent(run)) return;
           promptProgress.updatePartial(progressReqId, partialText);
         },
+        { presubmitDeadline, presubmitTimeoutMs, signal },
       );
+      assertCurrent();
       const cleaned = cleanAnswerText(rawReply);
       const pages = paginateForHud(cleaned.text, { sources: cleaned.sources });
       const pageInfo = await browser.getPageInfo(targetSessionId);
+      assertCurrent();
       const siteLabel = resolveDisplayLabel(profile, pageInfo.url, pageInfo.requestedUrl);
       history.add({
         url: pageInfo.url,
@@ -761,11 +1073,12 @@ export async function createBridgeServer(
       }
       throw err;
     } finally {
-      if (!progressFinished) {
+      if (!progressFinished && isRunCurrent(run)) {
         promptProgress.finish(progressReqId, { phase: 'error', clearText: true });
       }
-      currentPromptTranscript = null;
-      promptBusy = false;
+      if (activePrompt?.gen === run.gen) {
+        currentPromptTranscript = null;
+      }
     }
   }
 
@@ -847,7 +1160,20 @@ export async function createBridgeServer(
         keepAliveTimer.unref();
         const cleanupSse = () => {
           clearInterval(keepAliveTimer);
-          sseClients.delete(res);
+          const wasPresent = sseClients.delete(res);
+          if (wasPresent && sseClients.size === 0 && activePrompt && !closing) {
+            const genAtDisconnect = activePrompt.gen;
+            clearSseDisconnectGraceTimer();
+            sseDisconnectGraceTimer = setTimeout(() => {
+              sseDisconnectGraceTimer = null;
+              if (sseClients.size === 0 && activePrompt?.gen === genAtDisconnect && !closing) {
+                void abortActivePrompt('sse_disconnect', { gen: genAtDisconnect, waitMs: 0 });
+              }
+            }, sseDisconnectGraceMs);
+            if (typeof sseDisconnectGraceTimer === 'object' && sseDisconnectGraceTimer !== null && 'unref' in sseDisconnectGraceTimer && typeof sseDisconnectGraceTimer.unref === 'function') {
+              sseDisconnectGraceTimer.unref();
+            }
+          }
         };
         req.on('close', cleanupSse);
         res.on('close', cleanupSse);
@@ -859,6 +1185,7 @@ export async function createBridgeServer(
         }
         if (!res.destroyed && !res.writableEnded) {
           sseClients.add(res);
+          clearSseDisconnectGraceTimer();
         } else {
           cleanupSse();
         }
@@ -896,6 +1223,7 @@ export async function createBridgeServer(
           sttAvailable: activeStt.adapter.available,
           sttDetail: activeStt.adapter.detail,
           showSttTime: currentSettings.showSttTime,
+          quietVoiceBoost: currentSettings.quietVoiceBoost,
           lastSttDurationMs,
           lastSttProvider,
           keepSiteConnected: currentSettings.keepSiteConnected,
@@ -928,6 +1256,7 @@ export async function createBridgeServer(
           await waitForKeepAlive();
           const shouldActivate = body.activate !== false;
           if (shouldActivate) {
+            await abortActivePrompt('session_open', { sessionId: browser.getActiveSessionId() });
             emitPhase('navigating', `Opening ${normalized}...`);
           }
           let opened: Awaited<ReturnType<typeof browser.openOrSwitchSession>>;
@@ -979,6 +1308,9 @@ export async function createBridgeServer(
           sendJson(res, 400, { error: 'sessionId is required' });
           return;
         }
+        if (activePrompt && (!activePrompt.sessionId || activePrompt.sessionId !== targetId)) {
+          await abortActivePrompt('session_switch');
+        }
         const switched = await browser.switchSession(targetId);
         const auth = await refreshAuthState(switched.sessionId);
         const session = enrichSessionSnapshot({ ...switched, authState: auth });
@@ -1004,6 +1336,9 @@ export async function createBridgeServer(
       const activateMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/activate$/);
       if (req.method === 'POST' && activateMatch) {
         const targetId = decodeURIComponent(activateMatch[1]!);
+        if (activePrompt && (!activePrompt.sessionId || activePrompt.sessionId !== targetId)) {
+          await abortActivePrompt('session_switch');
+        }
         const switched = await browser.switchSession(targetId);
         const auth = await refreshAuthState(switched.sessionId);
         const session = enrichSessionSnapshot({ ...switched, authState: auth });
@@ -1029,6 +1364,7 @@ export async function createBridgeServer(
       const deleteSessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (req.method === 'DELETE' && deleteSessionMatch) {
         const targetId = decodeURIComponent(deleteSessionMatch[1]!);
+        await abortActivePrompt('session_deleted', { sessionId: targetId });
         const closed = await browser.closeSession(targetId);
         if (closed.activeSessionId) {
           await refreshAuthState(closed.activeSessionId);
@@ -1082,6 +1418,7 @@ export async function createBridgeServer(
           }
         }
 
+        await abortActivePrompt('navigate', { sessionId: targetSessionId ?? browser.getActiveSessionId() });
         const result = await navigateAndSync(normalized, {
           source: body.autoRestore === true ? 'auto-restore' : 'api',
           sessionId: targetSessionId,
@@ -1251,6 +1588,13 @@ export async function createBridgeServer(
 
       if (req.method === 'GET' && pathname === '/api/prompt/progress') {
         const targetSessionId = resolveSessionIdParam(req, reqUrl);
+        if (
+          activePrompt &&
+          (!targetSessionId || !activePrompt.sessionId || activePrompt.sessionId === targetSessionId)
+        ) {
+          activePrompt.usedProgressPolling = true;
+          activePrompt.lastProgressPollAt = Date.now();
+        }
         sendJson(res, 200, promptProgress.getSnapshot(targetSessionId, currentPhase));
         return;
       }
@@ -1266,15 +1610,17 @@ export async function createBridgeServer(
         keepAlive.recordActivity();
         activeBrowserOps += 1;
         currentVoiceStt = null;
+        const run = await beginPromptRun(targetSessionId ?? browser.getActiveSessionId(), 'sending');
         try {
-          await waitForKeepAlive();
-          const result = await runPromptPipeline(text, {
+          await waitForKeepAlive(5_000, run.controller.signal);
+          const result = await runPromptPipeline(text, run, {
             mode: body.mode,
             profileOverride: body.profile,
             sessionId: targetSessionId,
           });
           sendJson(res, 200, result);
         } finally {
+          endPromptRun(run);
           activeBrowserOps -= 1;
           keepAlive.recordActivity();
         }
@@ -1282,7 +1628,25 @@ export async function createBridgeServer(
       }
 
       if (req.method === 'POST' && pathname === '/api/voice-prompt') {
-        const activeStt = resolveActiveStt();
+        const earlyBoost = resolveVoiceBoost(
+          reqUrl.searchParams.get('boost'),
+          req.headers['x-evwt-boost'],
+          settings.get().quietVoiceBoost,
+        );
+        const sttChoice = resolveVoiceSttOverride(earlyBoost, reqUrl.searchParams.get('boostStt'));
+        if (sttChoice.kind === 'invalid') {
+          sendJson(res, 400, {
+            error: 'Invalid boostStt provider. Use one of: ' + VOICE_STT_PROVIDERS.join(', '),
+            code: 'invalid_boost_stt',
+          });
+          return;
+        }
+        const overrideProvider = sttChoice.kind === 'override' ? sttChoice.provider : undefined;
+        const activeStt = resolveActiveStt(overrideProvider);
+        logger.info('Voice prompt STT provider selected', {
+          provider: activeStt.provider,
+          reason: overrideProvider ? 'whisper_override' : earlyBoost ? 'no_override' : 'whisper_mode_off',
+        });
         if (!activeStt.adapter.available) {
           emitPhase('error', `${activeStt.provider === 'local' ? 'Whisper' : activeStt.provider} STT unavailable`);
           sendJson(res, 503, {
@@ -1296,10 +1660,8 @@ export async function createBridgeServer(
         keepAlive.recordActivity();
         activeBrowserOps += 1;
         currentVoiceStt = null;
-        const voiceProgressReqId = promptProgress.begin(
-          targetSessionId ?? browser.getActiveSessionId(),
-          'transcribing',
-        );
+        const run = await beginPromptRun(targetSessionId ?? browser.getActiveSessionId(), 'transcribing');
+        const voiceProgressReqId = run.progressReqId;
         let handedOffToPipeline = false;
         try {
           const rawAudio = await readRawBody(req);
@@ -1316,6 +1678,7 @@ export async function createBridgeServer(
           const wavStats = analyzeWavPcm(wavBuf);
           logger.debug('Voice prompt audio received', {
             provider: activeStt.provider,
+            model: activeStt.model,
             requestedLang: requestedLang || 'none',
             effectiveLang: lang,
             bytes: wavBuf.byteLength,
@@ -1331,25 +1694,69 @@ export async function createBridgeServer(
               : {}),
           });
 
+          const boostEnabled = earlyBoost;
+          const boostResult = processQuietVoiceWav(wavBuf, boostEnabled);
+          logger.debug('Quiet voice boost', {
+            enabled: boostResult.enabled,
+            applied: boostResult.applied,
+            skipped: boostResult.skipped,
+            reason: boostResult.reason,
+            beforeRms: boostResult.beforeRms,
+            beforePeak: boostResult.beforePeak,
+            afterRms: boostResult.afterRms,
+            afterPeak: boostResult.afterPeak,
+            gainLinear: boostResult.gainLinear,
+            gainDb: boostResult.gainDb,
+          });
+
           const wavPath = path.join(tempDir, `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
           let rawTranscript = '';
           let sttDurationMs = 0;
           try {
-            fs.writeFileSync(wavPath, wavBuf);
-            emitPhase('transcribing', 'Transcribing...');
+            fs.writeFileSync(wavPath, boostResult.buffer);
+            if (isRunCurrent(run)) {
+              emitPhase('transcribing', 'Transcribing...');
+            }
+            logger.debug('STT started', {
+              provider: activeStt.provider,
+              model: activeStt.model,
+              lang,
+              timeoutMs: config.sttTimeoutMs,
+            });
             const t0 = performance.now();
+            let outcome = 'ok';
             try {
-              rawTranscript = (await activeStt.adapter.transcribe(wavPath, lang)).trim();
+              rawTranscript = (await activeStt.adapter.transcribe(wavPath, lang, run.controller.signal)).trim();
             } catch (err) {
               if (isEmptyTranscriptError(err)) {
                 rawTranscript = '';
+                outcome = 'empty';
+              } else if (err instanceof SttAbortedError || run.controller.signal.aborted) {
+                outcome = 'cancelled';
+                throw new PromptCancelledError();
+              } else if (err instanceof SttNoResponseError) {
+                outcome = 'no_response';
+                throw err;
               } else {
+                outcome = 'error';
                 throw err;
               }
+            } finally {
+              sttDurationMs = Math.round(performance.now() - t0);
+              logger.debug('STT finished', {
+                provider: activeStt.provider,
+                model: activeStt.model,
+                durationMs: sttDurationMs,
+                outcome,
+                transcriptLength: outcome === 'ok' ? rawTranscript.length : 0,
+              });
             }
-            sttDurationMs = Math.round(performance.now() - t0);
           } finally {
             fs.rmSync(wavPath, { force: true });
+          }
+
+          if (!isRunCurrent(run)) {
+            throw new PromptCancelledError();
           }
 
           lastSttDurationMs = sttDurationMs;
@@ -1359,6 +1766,7 @@ export async function createBridgeServer(
           const sanitized = sanitizeSttTranscript(rawTranscript);
           if (sanitized.blocked || !sanitized.text) {
             promptProgress.finish(voiceProgressReqId, { phase: 'idle', clearText: true });
+            handedOffToPipeline = true;
             logger.debug('Filtered empty or non-speech transcript', {
               provider: activeStt.provider,
               effectiveLang: lang,
@@ -1378,17 +1786,31 @@ export async function createBridgeServer(
           }
 
           const transcript = sanitized.text;
+          if (reqUrl.searchParams.get('confirm') === '1') {
+            // Confirm-before-send: transcribe only. Nothing is sent to the website.
+            promptProgress.finish(voiceProgressReqId, { phase: 'idle', clearText: true });
+            handedOffToPipeline = true;
+            currentVoiceStt = null;
+            emitPhase('idle', 'Awaiting confirmation');
+            sendJson(res, 200, {
+              ok: true,
+              pendingConfirmation: true,
+              transcript,
+              sttDurationMs,
+              sttProvider: activeStt.provider,
+            });
+            return;
+          }
           currentPromptTranscript = transcript;
           promptProgress.setPhase(voiceProgressReqId, 'sending');
           emitPhase('sending', 'Sending prompt...');
 
-          await waitForKeepAlive();
+          await waitForKeepAlive(5_000, run.controller.signal);
           handedOffToPipeline = true;
-          const result = await runPromptPipeline(transcript, {
+          const result = await runPromptPipeline(transcript, run, {
             mode,
             profileOverride,
             sessionId: targetSessionId,
-            existingProgressReqId: voiceProgressReqId,
           });
           sendJson(res, 200, {
             ...result,
@@ -1396,11 +1818,10 @@ export async function createBridgeServer(
             sttProvider: activeStt.provider,
           });
         } finally {
-          if (!handedOffToPipeline) {
+          if (!handedOffToPipeline && isRunCurrent(run)) {
             promptProgress.finish(voiceProgressReqId, { phase: 'error', clearText: true });
           }
-          currentPromptTranscript = null;
-          currentVoiceStt = null;
+          endPromptRun(run);
           activeBrowserOps -= 1;
           keepAlive.recordActivity();
         }
@@ -1410,15 +1831,39 @@ export async function createBridgeServer(
       if (req.method === 'POST' && pathname === '/api/new-chat') {
         const body = await readJsonBody<{ sessionId?: string }>(req).catch(() => ({} as { sessionId?: string }));
         const targetSessionId = resolveSessionIdParam(req, reqUrl, body.sessionId);
+        await abortActivePrompt('new_chat', { sessionId: targetSessionId ?? browser.getActiveSessionId() });
         keepAlive.recordActivity();
         activeBrowserOps += 1;
         try {
           await waitForKeepAlive();
           const { profile } = await resolveActiveProfile(targetSessionId);
           const out = await browser.newChat(profile, targetSessionId);
-          emitPhase('idle', 'Started new chat');
           void emitSessions();
-          sendJson(res, 200, { ok: true, profile: profile.name, sessionId: out.sessionId });
+          if (!out.verified) {
+            const warning = out.warning || 'New chat failed: control not found and conversation did not reset';
+            emitPhase('error', warning);
+            sendJson(res, 502, {
+              ok: false,
+              error: warning,
+              warning,
+              code: 'new_chat_failed',
+              profile: profile.name,
+              sessionId: out.sessionId,
+              verified: false,
+              method: out.method,
+              selectorMatched: out.selectorMatched ?? false,
+            });
+            return;
+          }
+          emitPhase('idle', 'Started new chat');
+          sendJson(res, 200, {
+            ok: true,
+            profile: profile.name,
+            sessionId: out.sessionId,
+            verified: true,
+            method: out.method,
+            selectorMatched: out.selectorMatched ?? true,
+          });
         } finally {
           activeBrowserOps -= 1;
           keepAlive.recordActivity();
@@ -1483,7 +1928,8 @@ export async function createBridgeServer(
           if (body) body.text = '';
           body = null;
           await waitForKeepAlive();
-          const out = await browser.remoteType(text, targetSessionId);
+          const { profile } = await resolveActiveProfile(targetSessionId);
+          const out = await browser.remoteType(text, targetSessionId, profile);
           sendJson(res, 200, out);
         } finally {
           if (body) {
@@ -1508,7 +1954,8 @@ export async function createBridgeServer(
         activeBrowserOps += 1;
         try {
           await waitForKeepAlive();
-          const out = await browser.remoteKey(key, targetSessionId);
+          const { profile } = await resolveActiveProfile(targetSessionId);
+          const out = await browser.remoteKey(key, targetSessionId, profile);
           sendJson(res, 200, out);
         } finally {
           activeBrowserOps -= 1;
@@ -1615,14 +2062,17 @@ export async function createBridgeServer(
         return;
       }
 
-      // ---- History Endpoints (Per-site filter + persistent deletion) ----
+      // ---- History Endpoints (Per-site filter + persistent hide/deletion) ----
       if (req.method === 'GET' && pathname === '/api/history') {
         const rawLimit = reqUrl.searchParams.get('limit');
         const defaultLimit = settings.get().historyLimit;
         const limit = rawLimit !== null ? parseHistoryLimit(rawLimit, defaultLimit) : defaultLimit;
         const siteUrl = resolveHistorySiteUrl(reqUrl);
+        const rawIncludeHidden = reqUrl.searchParams.get('includeHidden');
+        const includeHidden =
+          rawIncludeHidden === '0' || rawIncludeHidden?.toLowerCase() === 'false' ? false : true;
         sendJson(res, 200, {
-          items: history.list(limit, siteUrl),
+          items: history.list(limit, siteUrl, { includeHidden }),
           site: normalizeSiteKey(siteUrl) || null,
         });
         return;
@@ -1642,6 +2092,16 @@ export async function createBridgeServer(
         return;
       }
 
+      if (req.method === 'PATCH' && (pathname === '/api/history' || pathname === '/api/history/')) {
+        sendJson(res, 400, { error: 'History item id is required' });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname === '/api/history/') {
+        sendJson(res, 400, { error: 'History item id is required' });
+        return;
+      }
+
       if (req.method === 'DELETE' && pathname === '/api/history') {
         const siteUrl = resolveHistorySiteUrl(reqUrl);
         const deletedCount = history.clear(siteUrl);
@@ -1653,9 +2113,52 @@ export async function createBridgeServer(
         return;
       }
 
+      const patchHistoryMatch = pathname.match(/^\/api\/history\/([^/]+)$/);
+      if (req.method === 'PATCH' && patchHistoryMatch) {
+        let id: string;
+        try {
+          id = decodeURIComponent(patchHistoryMatch[1]!).trim();
+        } catch {
+          sendJson(res, 400, { error: 'Invalid history item id' });
+          return;
+        }
+        if (!id) {
+          sendJson(res, 400, { error: 'History item id is required' });
+          return;
+        }
+        let body: { hidden?: unknown };
+        try {
+          body = await readJsonBody<{ hidden?: unknown }>(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.hidden !== 'boolean') {
+          sendJson(res, 400, { error: 'hidden must be a boolean' });
+          return;
+        }
+        const updated = history.setHiddenById(id, body.hidden);
+        if (!updated) {
+          sendJson(res, 404, { error: 'History item not found' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, item: updated });
+        return;
+      }
+
       const deleteHistoryMatch = pathname.match(/^\/api\/history\/([^/]+)$/);
       if (req.method === 'DELETE' && deleteHistoryMatch) {
-        const id = decodeURIComponent(deleteHistoryMatch[1]!);
+        let id: string;
+        try {
+          id = decodeURIComponent(deleteHistoryMatch[1]!).trim();
+        } catch {
+          sendJson(res, 400, { error: 'Invalid history item id' });
+          return;
+        }
+        if (!id) {
+          sendJson(res, 400, { error: 'History item id is required' });
+          return;
+        }
         const deleted = history.deleteById(id);
         if (!deleted) {
           sendJson(res, 404, { error: 'History item not found' });
@@ -1695,6 +2198,22 @@ export async function createBridgeServer(
               body.groqApiKey = '';
               delete body.groqApiKey;
             }
+            if ('elevenlabsApiKey' in body) {
+              body.elevenlabsApiKey = '';
+              delete body.elevenlabsApiKey;
+            }
+            if ('clovaSpeechSecretKey' in body) {
+              body.clovaSpeechSecretKey = '';
+              delete body.clovaSpeechSecretKey;
+            }
+            if ('clovaCsrClientId' in body) {
+              body.clovaCsrClientId = '';
+              delete body.clovaCsrClientId;
+            }
+            if ('clovaCsrClientSecret' in body) {
+              body.clovaCsrClientSecret = '';
+              delete body.clovaCsrClientSecret;
+            }
           }
         }
         keepAlive.updateSettings({
@@ -1711,6 +2230,58 @@ export async function createBridgeServer(
       if (err instanceof SessionNotFoundError) {
         if (!res.headersSent) {
           sendJson(res, 404, { error: err.message });
+        }
+        return;
+      }
+      if (err instanceof PromptCancelledError || err instanceof SttAbortedError) {
+        logger.debug('Prompt cancelled', { path: pathname });
+        if (!activePrompt) {
+          emitPhase('error', 'Prompt cancelled', { code: 'prompt_cancelled' });
+        }
+        if (!res.headersSent) {
+          sendJson(res, 409, { error: 'Prompt cancelled', code: 'prompt_cancelled', cancelled: true });
+        }
+        return;
+      }
+      if (err instanceof SttNoResponseError) {
+        const sttProvider = settings.get().sttProvider;
+        logger.error('STT provider did not respond', {
+          path: pathname,
+          code: err.code,
+          provider: sttProvider,
+          timeoutMs: err.timeoutMs,
+        });
+        emitPhase('error', err.message, { code: err.code, sttProvider });
+        if (!res.headersSent) {
+          sendJson(res, err.httpStatus, { error: err.message, code: err.code, sttProvider });
+        }
+        return;
+      }
+      if (err instanceof PromptTimeoutError) {
+        logger.error('API request timed out', { path: pathname, stage: err.stage, code: err.code, error: err.message });
+        emitPhase('error', err.message);
+        if (!res.headersSent) {
+          sendJson(res, err.httpStatus, { error: err.message, code: err.code, stage: err.stage });
+        }
+        return;
+      }
+      if (err instanceof PromptPageNotReadyError) {
+        logger.error('API request failed: page not ready', { path: pathname, code: err.code, error: err.message });
+        emitPhase('error', err.message);
+        if (!res.headersSent) {
+          sendJson(res, err.httpStatus, { error: err.message, code: err.code });
+        }
+        return;
+      }
+      if (err instanceof PromptSubmitFailedError) {
+        logger.error('API request failed: prompt submit failed', {
+          path: pathname,
+          code: err.code,
+          error: err.message,
+        });
+        emitPhase('error', err.message, { code: err.code });
+        if (!res.headersSent) {
+          sendJson(res, err.httpStatus, { error: err.message, code: err.code });
         }
         return;
       }
@@ -1810,6 +2381,8 @@ export async function createBridgeServer(
     waitForStartupRestore: () => startupRestorePromise ?? Promise.resolve(),
     async close() {
       closing = true;
+      clearSseDisconnectGraceTimer();
+      await abortActivePrompt('server_close', { waitMs: 500 });
       keepAlive.stop();
       clearInterval(authTimer);
       for (const client of sseClients) {

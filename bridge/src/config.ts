@@ -39,10 +39,18 @@ export interface BridgeConfig {
   geminiSttModel: string;
   openaiSttModel: string;
   groqSttModel: string;
+  elevenlabsSttModel: string;
   geminiApiKey: string;
   openaiApiKey: string;
   groqApiKey: string;
+  elevenlabsApiKey: string;
+  clovaSpeechSecretKey: string;
+  clovaSpeechInvokeUrl: string;
+  clovaBoostings: string;
+  clovaCsrClientId: string;
+  clovaCsrClientSecret: string;
   showSttTime: boolean;
+  quietVoiceBoost: boolean;
   whisperUrl: string;
   whisperCmd: string;
   whisperModel: string;
@@ -61,9 +69,13 @@ export interface BridgeConfig {
   keepAliveReloadHours: number;
   keepSiteConnected: boolean;
   historyLimit: number;
+  promptPresubmitTimeoutMs: number;
+  promptReplyStartTimeoutMs: number;
+  sttTimeoutMs: number;
+  promptClientIdleAbortMs: number;
 }
 
-export type SttProvider = 'local' | 'gemini' | 'openai' | 'groq';
+export type SttProvider = 'local' | 'gemini' | 'openai' | 'groq' | 'elevenlabs' | 'clova';
 export const DEFAULT_STT_PROVIDER: SttProvider = 'local';
 export const DEFAULT_GEMINI_STT_MODEL = 'gemini-transcribe-1';
 export const GEMINI_STT_MODELS = [
@@ -85,12 +97,52 @@ export const GROQ_STT_MODELS = [
   'whisper-large-v3-turbo',
   'whisper-large-v3',
 ] as const;
+export const DEFAULT_ELEVENLABS_STT_MODEL = 'scribe_v3';
+export const ELEVENLABS_STT_MODELS = [
+  'scribe_v3',
+] as const;
+export const DEFAULT_CLOVA_SPEECH_INVOKE_URL = 'https://clovaspeech-gw.ncloud.com';
 export const DEFAULT_SHOW_STT_TIME = false;
+export const DEFAULT_QUIET_VOICE_BOOST = false;
+
+export function validateClovaSpeechInvokeUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Invalid CLOVA Speech Invoke URL: must be a valid https:// URL');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('CLOVA Speech Invoke URL must use https:// (refusing to send Secret Key over non-HTTPS)');
+  }
+  if (parsed.username || parsed.password || /^https:\/\/[^/?#]*@/i.test(trimmed)) {
+    throw new Error('CLOVA Speech Invoke URL must not include a username or password');
+  }
+  if (parsed.search || trimmed.includes('?')) {
+    throw new Error('CLOVA Speech Invoke URL must not include a query string');
+  }
+  if (parsed.hash || trimmed.includes('#')) {
+    throw new Error('CLOVA Speech Invoke URL must not include a fragment');
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return cleanPath ? `${parsed.origin}${cleanPath}` : parsed.origin;
+}
 
 export function parseSttProvider(val: unknown, fallback: SttProvider = DEFAULT_STT_PROVIDER): SttProvider {
   if (typeof val !== 'string') return fallback;
   const lower = val.trim().toLowerCase();
-  if (lower === 'local' || lower === 'gemini' || lower === 'openai' || lower === 'groq') return lower;
+  if (
+    lower === 'local' ||
+    lower === 'gemini' ||
+    lower === 'openai' ||
+    lower === 'groq' ||
+    lower === 'elevenlabs' ||
+    lower === 'clova'
+  ) {
+    return lower;
+  }
   return fallback;
 }
 
@@ -106,6 +158,67 @@ export const DEFAULT_KEEP_SITE_CONNECTED = true;
 export const DEFAULT_HISTORY_LIMIT = 20;
 export const MIN_HISTORY_LIMIT = 1;
 export const MAX_HISTORY_LIMIT = 50;
+
+export const DEFAULT_PROMPT_PRESUBMIT_TIMEOUT_MS = 25_000;
+export const DEFAULT_PROMPT_REPLY_START_TIMEOUT_MS = 50_000;
+export const MIN_PROMPT_TIMEOUT_MS = 100;
+export const MAX_PROMPT_TIMEOUT_MS = 300_000;
+
+export const DEFAULT_STT_TIMEOUT_MS = 20_000;
+export const MIN_STT_TIMEOUT_MS = 500;
+export const MAX_STT_TIMEOUT_MS = 120_000;
+
+export const DEFAULT_PROMPT_CLIENT_IDLE_ABORT_MS = 15_000;
+export const MIN_PROMPT_CLIENT_IDLE_ABORT_MS = 200;
+export const MAX_PROMPT_CLIENT_IDLE_ABORT_MS = 300_000;
+
+export function parseSttTimeoutMs(val: unknown, fallback = DEFAULT_STT_TIMEOUT_MS): number {
+  if (val === undefined || val === null || typeof val === 'boolean') return fallback;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(MAX_STT_TIMEOUT_MS, Math.max(MIN_STT_TIMEOUT_MS, Math.round(n)));
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return fallback;
+    return Math.min(MAX_STT_TIMEOUT_MS, Math.max(MIN_STT_TIMEOUT_MS, Math.round(val)));
+  }
+  return fallback;
+}
+
+export function parsePromptClientIdleAbortMs(val: unknown, fallback = DEFAULT_PROMPT_CLIENT_IDLE_ABORT_MS): number {
+  if (val === undefined || val === null || typeof val === 'boolean') return fallback;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(MAX_PROMPT_CLIENT_IDLE_ABORT_MS, Math.max(MIN_PROMPT_CLIENT_IDLE_ABORT_MS, Math.round(n)));
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return fallback;
+    return Math.min(MAX_PROMPT_CLIENT_IDLE_ABORT_MS, Math.max(MIN_PROMPT_CLIENT_IDLE_ABORT_MS, Math.round(val)));
+  }
+  return fallback;
+}
+
+export function parsePromptTimeoutMs(val: unknown, fallback: number): number {
+  if (val === undefined || val === null || typeof val === 'boolean') return fallback;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(MAX_PROMPT_TIMEOUT_MS, Math.max(MIN_PROMPT_TIMEOUT_MS, Math.round(n)));
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return fallback;
+    return Math.min(MAX_PROMPT_TIMEOUT_MS, Math.max(MIN_PROMPT_TIMEOUT_MS, Math.round(val)));
+  }
+  return fallback;
+}
 
 export function parseHistoryLimit(val: unknown, fallback = DEFAULT_HISTORY_LIMIT): number {
   if (val === undefined || val === null || typeof val === 'boolean') return fallback;
@@ -300,13 +413,28 @@ export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig 
     groqSttModel:
       (overrides.groqSttModel ?? process.env.GROQ_STT_MODEL ?? DEFAULT_GROQ_STT_MODEL).trim() ||
       DEFAULT_GROQ_STT_MODEL,
+    elevenlabsSttModel:
+      (overrides.elevenlabsSttModel ?? process.env.ELEVENLABS_STT_MODEL ?? DEFAULT_ELEVENLABS_STT_MODEL).trim() ||
+      DEFAULT_ELEVENLABS_STT_MODEL,
     geminiApiKey: (overrides.geminiApiKey ?? process.env.GEMINI_API_KEY ?? '').trim(),
     openaiApiKey: (overrides.openaiApiKey ?? process.env.OPENAI_API_KEY ?? '').trim(),
     groqApiKey: (overrides.groqApiKey ?? process.env.GROQ_API_KEY ?? '').trim(),
+    elevenlabsApiKey: (overrides.elevenlabsApiKey ?? process.env.ELEVENLABS_API_KEY ?? '').trim(),
+    clovaSpeechSecretKey: (overrides.clovaSpeechSecretKey ?? process.env.CLOVA_SPEECH_SECRET_KEY ?? '').trim(),
+    clovaSpeechInvokeUrl:
+      (overrides.clovaSpeechInvokeUrl ?? process.env.CLOVA_SPEECH_INVOKE_URL ?? '').trim() ||
+      DEFAULT_CLOVA_SPEECH_INVOKE_URL,
+    clovaBoostings: (overrides.clovaBoostings ?? process.env.CLOVA_SPEECH_BOOSTINGS ?? '').trim(),
+    clovaCsrClientId: (overrides.clovaCsrClientId ?? process.env.CLOVA_CSR_CLIENT_ID ?? '').trim(),
+    clovaCsrClientSecret: (overrides.clovaCsrClientSecret ?? process.env.CLOVA_CSR_CLIENT_SECRET ?? '').trim(),
     showSttTime:
       overrides.showSttTime !== undefined
         ? parseKeepAliveBool(overrides.showSttTime, DEFAULT_SHOW_STT_TIME)
         : parseKeepAliveBool(process.env.SHOW_STT_TIME, DEFAULT_SHOW_STT_TIME),
+    quietVoiceBoost:
+      overrides.quietVoiceBoost !== undefined
+        ? parseKeepAliveBool(overrides.quietVoiceBoost, DEFAULT_QUIET_VOICE_BOOST)
+        : parseKeepAliveBool(process.env.QUIET_VOICE_BOOST, DEFAULT_QUIET_VOICE_BOOST),
     whisperUrl: (overrides.whisperUrl ?? process.env.WHISPER_URL ?? '').trim(),
     whisperCmd: overrides.whisperCmd ?? (process.env.WHISPER_CMD || '').trim(),
     whisperModel: overrides.whisperModel ?? (process.env.WHISPER_MODEL || 'base').trim(),
@@ -340,5 +468,21 @@ export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig 
       overrides.historyLimit !== undefined
         ? parseHistoryLimit(overrides.historyLimit, DEFAULT_HISTORY_LIMIT)
         : parseHistoryLimit(process.env.HISTORY_LIMIT, DEFAULT_HISTORY_LIMIT),
+    promptPresubmitTimeoutMs:
+      overrides.promptPresubmitTimeoutMs !== undefined
+        ? parsePromptTimeoutMs(overrides.promptPresubmitTimeoutMs, DEFAULT_PROMPT_PRESUBMIT_TIMEOUT_MS)
+        : parsePromptTimeoutMs(process.env.PROMPT_PRESUBMIT_TIMEOUT_MS, DEFAULT_PROMPT_PRESUBMIT_TIMEOUT_MS),
+    promptReplyStartTimeoutMs:
+      overrides.promptReplyStartTimeoutMs !== undefined
+        ? parsePromptTimeoutMs(overrides.promptReplyStartTimeoutMs, DEFAULT_PROMPT_REPLY_START_TIMEOUT_MS)
+        : parsePromptTimeoutMs(process.env.PROMPT_REPLY_START_TIMEOUT_MS, DEFAULT_PROMPT_REPLY_START_TIMEOUT_MS),
+    sttTimeoutMs:
+      overrides.sttTimeoutMs !== undefined
+        ? parseSttTimeoutMs(overrides.sttTimeoutMs, DEFAULT_STT_TIMEOUT_MS)
+        : parseSttTimeoutMs(process.env.STT_TIMEOUT_MS, DEFAULT_STT_TIMEOUT_MS),
+    promptClientIdleAbortMs:
+      overrides.promptClientIdleAbortMs !== undefined
+        ? parsePromptClientIdleAbortMs(overrides.promptClientIdleAbortMs, DEFAULT_PROMPT_CLIENT_IDLE_ABORT_MS)
+        : parsePromptClientIdleAbortMs(process.env.PROMPT_CLIENT_IDLE_ABORT_MS, DEFAULT_PROMPT_CLIENT_IDLE_ABORT_MS),
   };
 }

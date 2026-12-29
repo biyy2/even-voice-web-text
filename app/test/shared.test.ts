@@ -1,5 +1,8 @@
+import path from 'node:path';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { BridgeApiClient } from '../src/api.js';
 import {
   applyHistoryResult,
   applyHistoryScopeFilter,
@@ -8,6 +11,7 @@ import {
   applyStreamingProgress,
   authFieldsSignature,
   beginTypedPrompt,
+  buildClovaSettingsPatch,
   buildHudAnswerPages,
   buildHudSiteItems,
   buildHudThinkingScreen,
@@ -24,12 +28,14 @@ import {
   createHudMenuState,
   createHudSiteState,
   createInitialReplyState,
+  DEFAULT_CLOVA_SPEECH_INVOKE_URL,
   DEFAULT_CONCISE_SUFFIX_EN,
   DEFAULT_CONCISE_SUFFIX_KO,
   DEFAULT_HISTORY_LIMIT,
   DEFAULT_HISTORY_SCOPE,
   DEFAULT_KEEP_SITE_CONNECTED,
   DEFAULT_PREVIEW_SYNC_INTERVAL_MS,
+  DEFAULT_QUIET_VOICE_BOOST,
   encodePcm16ToWav,
   expandHudHistorySelection,
   extractHudGestureEventType,
@@ -68,6 +74,7 @@ import {
   moveHudHistorySelection,
   moveHudMenuSelection,
   moveHudSiteSelection,
+  normalizeClovaInvokeUrlForInput,
   normalizeEventType,
   normalizeHistoryLimit,
   normalizeHistoryScope,
@@ -75,6 +82,10 @@ import {
   normalizeKeepSiteConnected,
   normalizePcmChunk,
   normalizePromptMode,
+  normalizeQuietVoiceBoost,
+  normalizeQuietVoiceStt,
+  quietVoiceSttParam,
+  DEFAULT_QUIET_VOICE_STT,
   normalizeSiteKey,
   paginateForHud,
   parsePairingInput,
@@ -82,6 +93,7 @@ import {
   PreviewSyncController,
   PromptModeSyncController,
   pruneExpandedHistoryIds,
+  QuietVoiceBoostSync,
   renderHudHistoryList,
   renderHudMenu,
   renderHudSiteList,
@@ -183,6 +195,9 @@ describe('parseStoredConfig', () => {
       rememberToken: true,
       promptMode: 'detailed',
       whisperLang: 'ko',
+      quietVoiceBoost: false,
+      quietVoiceStt: 'elevenlabs',
+      confirmBeforeSend: false,
       historyLimit: 20,
       historyScope: 'all',
     });
@@ -200,6 +215,9 @@ describe('parseStoredConfig', () => {
       rememberToken: false,
       promptMode: 'concise',
       whisperLang: 'auto',
+      quietVoiceBoost: false,
+      quietVoiceStt: 'elevenlabs',
+      confirmBeforeSend: false,
       historyLimit: 20,
       historyScope: 'all',
     });
@@ -658,6 +676,7 @@ describe('Compact G2 HUD header and Q/A layout', () => {
     assert.equal(formatSttDuration(0), '0.0s');
     assert.equal(formatSttProviderLabel('gemini'), 'Gemini');
     assert.equal(formatSttProviderLabel('openai'), 'OpenAI');
+    assert.equal(formatSttProviderLabel('clova'), 'CLOVA');
     assert.equal(formatSttProviderLabel('local'), 'Whisper');
 
     assert.equal(formatHudSttTiming(false, 800), '');
@@ -1192,15 +1211,19 @@ describe('Keep site connected helpers', () => {
 });
 
 describe('G2 HUD menu (Exit removed)', () => {
-  it('exposes only New Chat, Recent History (All), and Switch Site (Toggle Concise intentionally removed) with no Exit item', () => {
-    assert.equal(HUD_MENU_ITEMS.length, 3);
+  it('exposes New Chat, Recent History (All), Switch Site, and Whisper toggle (Toggle Concise intentionally removed) with no Exit item', () => {
+    assert.equal(HUD_MENU_ITEMS.length, 4);
     assert.deepEqual(
       HUD_MENU_ITEMS.map((item) => item.itemName),
-      ['New Chat', 'Recent History (All)', 'Switch Site'],
+      ['New Chat', 'Recent History (All)', 'Switch Site', 'Whisper: Off'],
     );
     assert.deepEqual(
       HUD_MENU_ITEMS.map((item) => item.itemID),
-      [HUD_MENU_IDS.NEW_CHAT, HUD_MENU_IDS.RECENT_HISTORY, HUD_MENU_IDS.SWITCH_SITE],
+      [HUD_MENU_IDS.NEW_CHAT, HUD_MENU_IDS.RECENT_HISTORY, HUD_MENU_IDS.SWITCH_SITE, HUD_MENU_IDS.TOGGLE_WHISPER],
+    );
+    assert.deepEqual(
+      getHudMenuItems('en', { quietVoiceBoost: true }).map((item) => item.itemName),
+      ['New Chat', 'Recent History (All)', 'Switch Site', 'Whisper: On'],
     );
     assert.equal('TOGGLE_CONCISE' in HUD_MENU_IDS, false);
     assert.equal('EXIT' in HUD_MENU_IDS, false);
@@ -1208,6 +1231,14 @@ describe('G2 HUD menu (Exit removed)', () => {
       HUD_MENU_ITEMS.some((item) => /exit/i.test(item.itemName)),
       false,
     );
+
+    const renderedOff = renderHudMenu(createHudMenuState(3), { locale: 'en', quietVoiceBoost: false });
+    assert.equal(renderedOff.split('\n').length, 6);
+    assert.ok(renderedOff.includes('> 4. Whisper: Off'), renderedOff);
+
+    const renderedOn = renderHudMenu(createHudMenuState(3), { locale: 'en', quietVoiceBoost: true });
+    assert.equal(renderedOn.split('\n').length, 6);
+    assert.ok(renderedOn.includes('> 4. Whisper: On'), renderedOn);
   });
 });
 
@@ -1739,6 +1770,8 @@ describe('UX overhaul pure helpers', () => {
 
   it('normalizes site keys, filters history per site, formats Groq label, and builds menu/site screens', () => {
     assert.equal(formatSttProviderLabel('groq'), 'Groq');
+    assert.equal(formatSttProviderLabel('elevenlabs'), 'ElevenLabs');
+    assert.equal(formatSttProviderLabel('clova'), 'CLOVA');
     assert.equal(normalizeSiteKey('https://ChatGPT.com/c/123'), 'https://chatgpt.com');
 
     const filtered = filterHistoryBySite(
@@ -2569,27 +2602,58 @@ describe('v0.2.0 historyScope persistence, labels, filtering, and streaming stat
     );
   });
 
-  it('updates ReplyViewState during streaming onto tail page and resets final answer to page 1', () => {
+  it('updates ReplyViewState during streaming on page 1, preserves manual paging, and resets on new prompt', () => {
     let s = beginTypedPrompt(createInitialReplyState(), 'Stream Q', 1, []);
-    const longPartial = Array.from({ length: 18 }, (_, i) => `Line ${i + 1} streaming text`).join('\n');
-    s = applyStreamingProgress(s, longPartial);
+    const part1 = Array.from({ length: 10 }, (_, i) => `Line ${i + 1} streaming text`).join('\n');
+    s = applyStreamingProgress(s, part1);
     assert.equal(s.status, 'progress');
-    assert.equal(s.answer, longPartial);
+    assert.equal(s.answer, part1);
     assert.ok(s.pages.length >= 2);
-    assert.equal(s.pageIndex, s.pages.length - 1, 'streaming must show tail page');
+    assert.equal(s.pageIndex, 0, 'streaming must start on page 1');
+
+    // Growing to more pages keeps user on page 1
+    const part2 = Array.from({ length: 20 }, (_, i) => `Line ${i + 1} streaming text`).join('\n');
+    s = applyStreamingProgress(s, part2);
+    assert.ok(s.pages.length >= 3);
+    assert.equal(s.pageIndex, 0, 'streaming must stay on page 1 as pages grow');
 
     // Empty / unchanged partial is a no-op
     assert.equal(applyStreamingProgress(s, '   '), s);
-    assert.equal(applyStreamingProgress(s, longPartial), s);
+    assert.equal(applyStreamingProgress(s, part2), s);
 
-    // Final completion resets back to page 1 (index 0) even when text equals final streamed chunk
+    // Manual paging to page 2 is preserved across further streaming growth
+    s = stepReplyPage(s, 1);
+    assert.equal(s.pageIndex, 1);
+    const part3 = Array.from({ length: 28 }, (_, i) => `Line ${i + 1} streaming text`).join('\n');
+    s = applyStreamingProgress(s, part3);
+    assert.ok(s.pages.length >= 4);
+    assert.equal(s.pageIndex, 1, 'manual page must be preserved during streaming');
+
+    // Stepping to the last page must NOT re-enable tail following when more pages arrive
+    const lastBeforeGrowth = s.pages.length - 1;
+    s = stepReplyPage(s, lastBeforeGrowth);
+    assert.equal(s.pageIndex, lastBeforeGrowth);
+    const part4 = Array.from({ length: 36 }, (_, i) => `Line ${i + 1} streaming text`).join('\n');
+    s = applyStreamingProgress(s, part4);
+    assert.ok(s.pages.length > lastBeforeGrowth + 1);
+    assert.equal(s.pageIndex, lastBeforeGrowth, 'reaching last page manually must not auto-follow tail');
+
+    // Returning to page 1 stays on page 1 when more pages arrive
+    s = stepReplyPage(s, -s.pageIndex);
+    assert.equal(s.pageIndex, 0);
+    const part5 = Array.from({ length: 44 }, (_, i) => `Line ${i + 1} streaming text`).join('\n');
+    s = applyStreamingProgress(s, part5);
+    assert.equal(s.pageIndex, 0);
+
+    // Complete typed prompt from page 2 preserves page 2
+    const onPage2 = stepReplyPage(s, 1);
     const done = completeTypedPrompt(
-      s,
+      onPage2,
       1,
       {
         authRequired: false,
         transcript: 'Stream Q',
-        answer: longPartial,
+        answer: part5,
         pages: [],
         sources: null,
         profile: 'claude',
@@ -2597,10 +2661,46 @@ describe('v0.2.0 historyScope persistence, labels, filtering, and streaming stat
       1000,
     );
     assert.equal(done.status, 'done');
-    assert.equal(done.pageIndex, 0, 'final answer must start on page 1/N');
+    assert.equal(done.pageIndex, 1, 'final answer must preserve manual streaming page');
 
     // Late streaming partial must not overwrite finished answer
     assert.equal(applyStreamingProgress(done, 'late chunk'), done);
+
+    // SSE reply event and sse_done history result preserve manual streaming page and clamp if shorter
+    const fromSse = applySseReplyEvent(onPage2, {
+      id: 'h-sse',
+      prompt: 'Stream Q',
+      answer: part5,
+      pages: [],
+      profile: 'claude',
+      ts: 't-sse',
+    });
+    assert.equal(fromSse.status, 'done');
+    assert.equal(fromSse.pageIndex, 1);
+
+    const fromSseClamped = applySseReplyEvent(onPage2, {
+      id: 'h-sse-short',
+      prompt: 'Stream Q',
+      answer: 'Short answer',
+      pages: [],
+      profile: 'claude',
+      ts: 't-short',
+    });
+    assert.equal(fromSseClamped.pageIndex, 0);
+
+    const fromHistory = applyHistoryResult(
+      onPage2,
+      [{ id: 'h-hist', ts: 't-h', profile: 'claude', prompt: 'Stream Q', answer: part5, pages: [] }],
+      'sse_done',
+    );
+    assert.equal(fromHistory.status, 'done');
+    assert.equal(fromHistory.pageIndex, 1);
+
+    // Starting a new prompt resets back to page 1 (index 0)
+    const nextTyped = beginTypedPrompt(done, 'Next Q', 2, []);
+    assert.equal(nextTyped.pageIndex, 0);
+    const nextSse = applyStatusEvent(done, { phase: 'sending', message: 'Sending...', ts: 't-next' });
+    assert.equal(nextSse.state.pageIndex, 0);
   });
 
   it('truncates OS menu items safely within 32 UTF-8 bytes without splitting surrogates', () => {
@@ -2627,22 +2727,374 @@ describe('v0.2.0 historyScope persistence, labels, filtering, and streaming stat
 
     for (const locale of ['ko', 'en', 'ja'] as const) {
       for (const siteLabel of ['Claude', 'Perplexity', '가나다라마바사아자차카타파하', `${'A'.repeat(30)}\u{1F600}Z`]) {
-        const items = getHudOsMenuItems(locale, {
-          historyScope: 'site',
-          siteLabel,
-          siteUrl: 'https://example.com',
-          bookmarks: [],
-        });
-        assert.equal(items.length, 3);
-        for (const item of items) {
-          const bytes = Buffer.byteLength(item.itemName, 'utf8');
-          assert.ok(
-            bytes <= HUD_OS_MENU_ITEM_MAX_UTF8_BYTES,
-            `${locale} OS menu item "${item.itemName}" exceeded 32 UTF-8 bytes (${bytes})`,
-          );
-          assertNoLoneSurrogate(item.itemName);
+        for (const quietVoiceBoost of [false, true]) {
+          const items = getHudOsMenuItems(locale, {
+            historyScope: 'site',
+            siteLabel,
+            siteUrl: 'https://example.com',
+            bookmarks: [],
+            quietVoiceBoost,
+          });
+          assert.equal(items.length, 4);
+          for (const item of items) {
+            const bytes = Buffer.byteLength(item.itemName, 'utf8');
+            assert.ok(
+              bytes <= HUD_OS_MENU_ITEM_MAX_UTF8_BYTES,
+              `${locale} OS menu item "${item.itemName}" exceeded 32 UTF-8 bytes (${bytes})`,
+            );
+            assertNoLoneSurrogate(item.itemName);
+          }
         }
       }
     }
+  });
+});
+
+describe('CLOVA Speech UI helpers', () => {
+  it('normalizes default and trailing-slash invoke URLs for the input placeholder behavior', () => {
+    assert.equal(DEFAULT_CLOVA_SPEECH_INVOKE_URL, 'https://clovaspeech-gw.ncloud.com');
+    assert.equal(normalizeClovaInvokeUrlForInput(undefined), '');
+    assert.equal(normalizeClovaInvokeUrlForInput(''), '');
+    assert.equal(normalizeClovaInvokeUrlForInput('https://clovaspeech-gw.ncloud.com'), '');
+    assert.equal(normalizeClovaInvokeUrlForInput('https://clovaspeech-gw.ncloud.com/'), '');
+    assert.equal(
+      normalizeClovaInvokeUrlForInput('https://clovaspeech-gw.ncloud.com/ext/v1/123/'),
+      'https://clovaspeech-gw.ncloud.com/ext/v1/123',
+    );
+  });
+
+  it('builds CLOVA settings patches covering save, clear, dirty omission, and legacy CSR fields', () => {
+    // Unchanged empty inputs omit invoke URL, boostings, and secrets
+    assert.deepEqual(
+      buildClovaSettingsPatch({
+        speechSecretKeyInput: '   ',
+        invokeUrlInput: '',
+        invokeUrlLoaded: '',
+        invokeUrlDirty: false,
+        boostingsInput: '',
+        boostingsLoaded: '',
+        boostingsDirty: false,
+        csrClientIdInput: '',
+        csrClientSecretInput: '',
+      }),
+      {},
+    );
+
+    // Entering new secret, invoke URL, boostings, and CSR values includes them trimmed
+    assert.deepEqual(
+      buildClovaSettingsPatch({
+        speechSecretKeyInput: '  TEST_SPEECH_KEY  ',
+        invokeUrlInput: '  https://clovaspeech-gw.ncloud.com/ext/v1  ',
+        invokeUrlLoaded: '',
+        invokeUrlDirty: true,
+        boostingsInput: '  네이버, 클로바  ',
+        boostingsLoaded: '',
+        boostingsDirty: true,
+        csrClientIdInput: '  TEST_ID  ',
+        csrClientSecretInput: '  TEST_SECRET  ',
+      }),
+      {
+        clovaSpeechSecretKey: 'TEST_SPEECH_KEY',
+        clovaSpeechInvokeUrl: 'https://clovaspeech-gw.ncloud.com/ext/v1',
+        clovaBoostings: '네이버, 클로바',
+        clovaCsrClientId: 'TEST_ID',
+        clovaCsrClientSecret: 'TEST_SECRET',
+      },
+    );
+
+    // Clearing previously saved invoke URL or boostings sends empty string to reset/clear them
+    assert.deepEqual(
+      buildClovaSettingsPatch({
+        speechSecretKeyInput: '',
+        invokeUrlInput: '',
+        invokeUrlLoaded: 'https://clovaspeech-gw.ncloud.com/ext/v1',
+        invokeUrlDirty: true,
+        boostingsInput: '   ',
+        boostingsLoaded: '네이버, 클로바',
+        boostingsDirty: true,
+        csrClientIdInput: '',
+        csrClientSecretInput: '',
+      }),
+      {
+        clovaSpeechInvokeUrl: '',
+        clovaBoostings: '',
+      },
+    );
+  });
+});
+
+describe('quietVoiceBoost config, storage, and API query param', () => {
+  it('defaults quietVoiceBoost to false, normalizes values, and persists via AppStorage', async () => {
+    assert.equal(DEFAULT_QUIET_VOICE_BOOST, false);
+    assert.equal(normalizeQuietVoiceBoost(undefined), false);
+    assert.equal(normalizeQuietVoiceBoost('invalid'), false);
+    assert.equal(normalizeQuietVoiceBoost('0'), false);
+    assert.equal(normalizeQuietVoiceBoost('false'), false);
+    assert.equal(normalizeQuietVoiceBoost(false), false);
+    assert.equal(normalizeQuietVoiceBoost('1'), true);
+    assert.equal(normalizeQuietVoiceBoost('true'), true);
+    assert.equal(normalizeQuietVoiceBoost(true), true);
+
+    assert.equal(parseStoredConfig({}).quietVoiceBoost, false);
+    assert.equal(parseStoredConfig({ quietVoiceBoost: '1' }).quietVoiceBoost, true);
+    assert.equal(parseStoredConfig({ quietVoiceBoost: '0' }).quietVoiceBoost, false);
+
+    const map = new Map<string, string>();
+    const fakeBridge = {
+      getLocalStorage: async (k: string) => map.get(k) ?? '',
+      setLocalStorage: async (k: string, v: string) => {
+        map.set(k, v);
+      },
+    };
+    const storage = new AppStorage();
+    storage.attachBridge(fakeBridge as never);
+
+    const initial = await storage.loadConfig();
+    assert.equal(initial.quietVoiceBoost, false);
+
+    await storage.saveConfig({ ...initial, quietVoiceBoost: true });
+    assert.equal(map.get('evwt_quiet_voice_boost'), '1');
+    assert.equal((await storage.loadConfig()).quietVoiceBoost, true);
+
+    await storage.saveConfig({ ...initial, quietVoiceBoost: false });
+    assert.equal(map.get('evwt_quiet_voice_boost'), '0');
+    assert.equal((await storage.loadConfig()).quietVoiceBoost, false);
+  });
+
+  it('always sends boost=1 or boost=0 on voicePrompt alongside lang', async () => {
+    const requestedUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      requestedUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          authRequired: false,
+          transcript: 'hi',
+          answer: 'hello',
+          pages: ['hello\n1/1'],
+          sources: null,
+          profile: 'generic',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const client = new BridgeApiClient();
+      client.configure('http://127.0.0.1:8788', 'TEST_TOKEN');
+      const wav = new ArrayBuffer(44);
+
+      await client.voicePrompt(wav, { lang: 'ko', quietVoiceBoost: true });
+      await client.voicePrompt(wav, { lang: 'ko', quietVoiceBoost: false });
+      await client.voicePrompt(wav, { lang: 'en' });
+
+      assert.equal(requestedUrls.length, 3);
+      assert.equal(requestedUrls[0], 'http://127.0.0.1:8788/api/voice-prompt?lang=ko&boost=1');
+      assert.equal(requestedUrls[1], 'http://127.0.0.1:8788/api/voice-prompt?lang=ko&boost=0');
+      assert.equal(requestedUrls[2], 'http://127.0.0.1:8788/api/voice-prompt?lang=en&boost=0');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('keeps Whisper: on / Whisper: off on a single line within maxCols without ugly fragments', () => {
+    const assertCleanWhisperHeader = (header: string, expectedLabel: string, maxCols = 48) => {
+      assert.ok(!header.includes('\n'), `header has newline: "${header}"`);
+      assert.ok(
+        stringDisplayWidth(header) <= maxCols,
+        `header > ${maxCols} cols (${stringDisplayWidth(header)}): "${header}"`,
+      );
+      assert.ok(header.includes(expectedLabel), `header missing "${expectedLabel}": "${header}"`);
+      assert.ok(!header.startsWith('|') && !header.startsWith(' |'), `leading separator: "${header}"`);
+      assert.ok(!header.includes('| |') && !header.includes(' |  | '), `duplicate separator: "${header}"`);
+      assert.ok(!header.startsWith('... | '), `ugly ellipsis site fragment: "${header}"`);
+    };
+
+    const wpOff = formatHudHeader({ site: 'Work Portal', connected: true, mode: 'concise', quietVoiceBoost: false });
+    assert.equal(wpOff, 'Work Portal | Concise | Ready | Whisper: off');
+    assertCleanWhisperHeader(wpOff, 'Whisper: off');
+
+    const wpOn = formatHudHeader({ site: 'Work Portal', connected: true, mode: 'concise', quietVoiceBoost: true });
+    assert.equal(wpOn, 'Work Portal | Concise | Ready | Whisper: on');
+    assertCleanWhisperHeader(wpOn, 'Whisper: on');
+
+    const recOn = formatHudHeader({ site: 'Claude', connected: true, mode: 'detailed', state: 'recording', quietVoiceBoost: true });
+    assert.equal(recOn, 'Claude | Full | Listening | Whisper: on');
+    assertCleanWhisperHeader(recOn, 'Whisper: on');
+
+    const transOff = formatHudHeader({ site: 'Claude', connected: true, mode: 'concise', state: 'transcribing', quietVoiceBoost: false });
+    assert.equal(transOff, 'Claude | Concise | Transcribing | Whisper: off');
+    assertCleanWhisperHeader(transOff, 'Whisper: off');
+
+    const thinkTimedOn = formatHudHeader({
+      site: 'Claude',
+      connected: true,
+      mode: 'concise',
+      state: 'thinking',
+      showSttTime: true,
+      lastSttDurationMs: 800,
+      quietVoiceBoost: true,
+    });
+    assert.equal(thinkTimedOn, 'Claude | Concise | Thinking | Whisper: on');
+    assertCleanWhisperHeader(thinkTimedOn, 'Whisper: on');
+
+    const offlineOff = formatHudHeader({ site: 'Bridge', connected: false, mode: 'concise', quietVoiceBoost: false });
+    assert.equal(offlineOff, 'Bridge | Concise | Not paired | Whisper: off');
+    assertCleanWhisperHeader(offlineOff, 'Whisper: off');
+
+    // Full text stays unchanged when maxCols permits it.
+    assert.equal(
+      formatHudHeader({ site: 'Work Portal', connected: true, mode: 'concise', maxCols: 64, quietVoiceBoost: false }),
+      'Work Portal | Concise | Ready (Tap to talk) | Whisper: off',
+    );
+
+    const longAscii = formatHudHeader({
+      site: 'Very Long Enterprise Assistant Workspace Name',
+      connected: true,
+      mode: 'concise',
+      state: 'idle',
+      maxCols: 48,
+      quietVoiceBoost: true,
+    });
+    assertCleanWhisperHeader(longAscii, 'Whisper: on');
+    assert.ok(longAscii.includes('...'));
+    assert.ok(longAscii.endsWith(' | Whisper: on'));
+
+    const longCjk = formatHudHeader({
+      site: '엔터프라이즈사내어시스턴트워크스페이스',
+      connected: true,
+      mode: 'concise',
+      state: 'idle',
+      maxCols: 48,
+      quietVoiceBoost: false,
+      locale: 'ko',
+    });
+    assertCleanWhisperHeader(longCjk, '속삭임: 꺼짐');
+    assert.ok(longCjk.includes('...'));
+    assert.ok(longCjk.endsWith(' | 속삭임: 꺼짐'));
+
+    // Small maxCols edge cases drop site/mode cleanly while preserving Whisper label.
+    const cols24 = formatHudHeader({ site: 'Bridge', connected: true, mode: 'concise', maxCols: 24, quietVoiceBoost: false });
+    assert.equal(cols24, 'Ready | Whisper: off');
+    assertCleanWhisperHeader(cols24, 'Whisper: off', 24);
+
+    const cols16 = formatHudHeader({ site: 'Bridge', connected: true, mode: 'concise', maxCols: 16, quietVoiceBoost: false });
+    assert.equal(cols16, 'Whisper: off');
+    assertCleanWhisperHeader(cols16, 'Whisper: off', 16);
+
+    const cols12 = formatHudHeader({ site: 'Bridge', connected: true, mode: 'concise', maxCols: 12, quietVoiceBoost: false });
+    assert.equal(cols12, 'Whisper: off');
+    assertCleanWhisperHeader(cols12, 'Whisper: off', 12);
+  });
+
+  it('coordinates two-way Whisper mode updates via QuietVoiceBoostSync without duplicate HUD refresh', async () => {
+    let enabled = false;
+    let checkbox = false;
+    const saved: boolean[] = [];
+    let hudRefreshes = 0;
+
+    const sync = new QuietVoiceBoostSync({
+      getEnabled: () => enabled,
+      setEnabled: (next) => {
+        enabled = next;
+      },
+      syncWebViewToggle: (next) => {
+        checkbox = next;
+      },
+      saveLocalConfig: () => {
+        saved.push(enabled);
+      },
+      refreshHud: () => {
+        hudRefreshes += 1;
+      },
+    });
+
+    // Unchanged value from WebView still persists but skips redundant HUD refresh
+    assert.equal(await sync.setFromWebView(false), false);
+    assert.equal(hudRefreshes, 0);
+    assert.deepEqual(saved, [false]);
+
+    // Changing from WebView updates state, checkbox, storage, and triggers 1 HUD refresh
+    assert.equal(await sync.setFromWebView(true), true);
+    assert.equal(enabled, true);
+    assert.equal(checkbox, true);
+    assert.equal(hudRefreshes, 1);
+    assert.deepEqual(saved, [false, true]);
+
+    // Toggling from HUD flips state, updates checkbox & storage, and does NOT call refreshHud (HUD handles its own single update)
+    assert.equal(await sync.toggleFromHud(), false);
+    assert.equal(enabled, false);
+    assert.equal(checkbox, false);
+    assert.equal(hudRefreshes, 1);
+    assert.deepEqual(saved, [false, true, false]);
+  });
+});
+
+describe('quietVoiceStt selector config, storage, and request params', () => {
+  it('defaults to elevenlabs, normalizes values, and persists immediately via AppStorage', async () => {
+    assert.equal(DEFAULT_QUIET_VOICE_STT, 'elevenlabs');
+    assert.equal(normalizeQuietVoiceStt(undefined), 'elevenlabs');
+    assert.equal(normalizeQuietVoiceStt(''), 'elevenlabs');
+    assert.equal(normalizeQuietVoiceStt('bogus'), 'elevenlabs');
+    for (const v of ['elevenlabs', 'clova', 'gemini', 'openai', 'groq', 'local', 'default']) {
+      assert.equal(normalizeQuietVoiceStt(v), v);
+    }
+    assert.equal(quietVoiceSttParam('default'), null);
+    assert.equal(quietVoiceSttParam('clova'), 'clova');
+    assert.equal(quietVoiceSttParam(undefined), 'elevenlabs');
+    assert.equal(parseStoredConfig({}).quietVoiceStt, 'elevenlabs');
+    assert.equal(parseStoredConfig({ quietVoiceStt: 'groq' }).quietVoiceStt, 'groq');
+
+    const map = new Map<string, string>();
+    const storage = new AppStorage();
+    storage.attachBridge({
+      getLocalStorage: async (k: string) => map.get(k) ?? '',
+      setLocalStorage: async (k: string, v: string) => {
+        map.set(k, v);
+      },
+    } as never);
+    const initial = await storage.loadConfig();
+    assert.equal(initial.quietVoiceStt, 'elevenlabs');
+    await storage.saveConfig({ ...initial, quietVoiceStt: 'default' });
+    assert.equal(map.get('evwt_quiet_voice_stt'), 'default');
+    assert.equal((await storage.loadConfig()).quietVoiceStt, 'default');
+    await storage.saveConfig({ ...initial, quietVoiceStt: 'openai' });
+    assert.equal((await storage.loadConfig()).quietVoiceStt, 'openai');
+  });
+
+  it('sends boostStt only when whisper mode is on and a dedicated engine is chosen', async () => {
+    const urls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      urls.push(String(input));
+      return new Response(
+        JSON.stringify({ authRequired: false, transcript: 'hi', answer: 'a', pages: ['a'], sources: null, profile: 'generic' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+    try {
+      const client = new BridgeApiClient();
+      client.configure('http://127.0.0.1:8788', 'TEST_TOKEN');
+      const wav = new ArrayBuffer(44);
+      await client.voicePrompt(wav, { lang: 'ko', quietVoiceBoost: true, quietVoiceStt: 'elevenlabs' });
+      await client.voicePrompt(wav, { lang: 'ko', quietVoiceBoost: true, quietVoiceStt: 'default' });
+      await client.voicePrompt(wav, { lang: 'ko', quietVoiceBoost: false, quietVoiceStt: 'elevenlabs' });
+      await client.voicePrompt(wav, { lang: 'ko', quietVoiceBoost: true, quietVoiceStt: 'local' });
+      assert.equal(urls[0], 'http://127.0.0.1:8788/api/voice-prompt?lang=ko&boost=1&boostStt=elevenlabs');
+      assert.equal(urls[1], 'http://127.0.0.1:8788/api/voice-prompt?lang=ko&boost=1');
+      assert.equal(urls[2], 'http://127.0.0.1:8788/api/voice-prompt?lang=ko&boost=0');
+      assert.equal(urls[3], 'http://127.0.0.1:8788/api/voice-prompt?lang=ko&boost=1&boostStt=local');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('renders the selector in the settings UI with all engines and default elevenlabs', () => {
+    const src = fs.readFileSync(path.join(process.cwd(), 'src', 'ui.ts'), 'utf8');
+    assert.ok(src.includes('id="set-quiet-voice-stt"'));
+    for (const v of ['elevenlabs', 'clova', 'gemini', 'openai', 'groq', 'local', 'default']) {
+      assert.ok(src.includes('<option value="' + v + '"'), 'missing option ' + v);
+    }
+    assert.ok(src.includes("t('settings.quietVoiceStt.label')"));
   });
 });

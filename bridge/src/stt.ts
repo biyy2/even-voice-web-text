@@ -1,13 +1,46 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { BridgeConfig } from './config.js';
+import {
+  DEFAULT_CLOVA_SPEECH_INVOKE_URL,
+  validateClovaSpeechInvokeUrl,
+  type BridgeConfig,
+} from './config.js';
+
+export const CLOUD_STT_TIMEOUT_MS = 20_000;
+
+export class SttNoResponseError extends Error {
+  readonly httpStatus = 504;
+  readonly code = 'stt_no_response';
+  readonly provider: string;
+  readonly timeoutMs: number;
+
+  constructor(providerLabel: string, timeoutMs: number, message?: string) {
+    super(
+      message ??
+        `${providerLabel} STT no response after ${Math.round(timeoutMs / 1000)}s — check your API key`,
+    );
+    this.name = 'SttNoResponseError';
+    this.provider = providerLabel;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export class SttAbortedError extends Error {
+  readonly httpStatus = 409;
+  readonly code = 'prompt_cancelled';
+
+  constructor() {
+    super('Prompt cancelled');
+    this.name = 'SttAbortedError';
+  }
+}
 
 export interface SttAdapter {
   readonly name: string;
   readonly available: boolean;
   readonly detail: string;
-  transcribe(wavPath: string, lang: string): Promise<string>;
+  transcribe(wavPath: string, lang: string, signal?: AbortSignal): Promise<string>;
 }
 
 export type NonSpeechReason = 'empty' | 'non_speech_tag' | 'punctuation_only';
@@ -483,8 +516,6 @@ export function createSttAdapter(config: BridgeConfig): SttAdapter {
   return new UnavailableSttAdapter();
 }
 
-export const CLOUD_STT_TIMEOUT_MS = 15_000;
-
 const BCP47_MAP: Record<string, string> = {
   ko: 'ko-KR',
   en: 'en-US',
@@ -514,30 +545,52 @@ export function isDedicatedGeminiTranscribeModel(model: string): boolean {
   return model === 'gemini-transcribe-1' || model === 'gemini-3.5-transcribe';
 }
 
-function scrubSecretText(text: string, secret: string): string {
+function scrubSecretsText(text: string, secrets: readonly string[]): string {
   if (!text) return '';
-  if (!secret) return text;
-  return text.split(secret).join('[REDACTED]');
+  const unique = [...new Set(secrets.map((s) => s.trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  let out = text;
+  for (const s of unique) {
+    out = out.split(s).join('[REDACTED]');
+  }
+  return out;
 }
 
-function extractApiErrorMessage(bodyText: string, secret: string): string {
+function scrubSecretText(text: string, secret: string): string {
+  return scrubSecretsText(text, secret ? [secret] : []);
+}
+
+function extractApiErrorMessage(bodyText: string, secret: string | readonly string[]): string {
+  const secrets = typeof secret === 'string' ? (secret ? [secret] : []) : secret;
   const trimmed = bodyText.trim();
   if (!trimmed) return '';
   try {
-    const parsed = JSON.parse(trimmed) as { error?: { message?: unknown } | string; message?: unknown };
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: unknown; errorMessage?: unknown } | string;
+      detail?: { message?: unknown } | string;
+      message?: unknown;
+      errorMessage?: unknown;
+    };
     const msg =
       typeof parsed.error === 'string'
         ? parsed.error
         : typeof parsed.error?.message === 'string'
           ? parsed.error.message
-          : typeof parsed.message === 'string'
-            ? parsed.message
-            : '';
-    if (msg) return scrubSecretText(msg.trim(), secret).slice(0, 240);
+          : typeof parsed.error?.errorMessage === 'string'
+            ? parsed.error.errorMessage
+            : typeof parsed.detail === 'string'
+              ? parsed.detail
+              : typeof parsed.detail?.message === 'string'
+                ? parsed.detail.message
+                : typeof parsed.errorMessage === 'string'
+                  ? parsed.errorMessage
+                  : typeof parsed.message === 'string'
+                    ? parsed.message
+                    : '';
+    if (msg) return scrubSecretsText(msg.trim(), secrets).slice(0, 240);
   } catch {
     // not JSON
   }
-  return scrubSecretText(trimmed, secret).slice(0, 240);
+  return scrubSecretsText(trimmed, secrets).slice(0, 240);
 }
 
 function formatCloudHttpError(
@@ -568,6 +621,79 @@ function isAbortOrTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as { name?: unknown }).name;
   return name === 'TimeoutError' || name === 'AbortError';
+}
+
+async function fetchCloudSttText(opts: {
+  fetchImpl: typeof fetch;
+  url: string;
+  init: RequestInit;
+  timeoutMs: number;
+  providerLabel: string;
+  secret?: string;
+  secrets?: readonly string[];
+  signal?: AbortSignal;
+}): Promise<{ res: Response; bodyText: string }> {
+  const { fetchImpl, url, init, timeoutMs, providerLabel, secret, secrets, signal } = opts;
+  const allSecrets = secrets ?? (secret ? [secret] : []);
+  if (signal?.aborted) {
+    throw new SttAbortedError();
+  }
+
+  const internalCtrl = new AbortController();
+  let timedOut = false;
+  let abortedByCaller = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let rejectRace: ((err: Error) => void) | null = null;
+
+  const racePromise = new Promise<never>((_resolve, reject) => {
+    rejectRace = reject;
+  });
+
+  const onCallerAbort = () => {
+    if (abortedByCaller || timedOut) return;
+    abortedByCaller = true;
+    internalCtrl.abort('cancelled');
+    rejectRace?.(new SttAbortedError());
+  };
+
+  if (signal) {
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  timer = setTimeout(() => {
+    if (timedOut || abortedByCaller) return;
+    timedOut = true;
+    internalCtrl.abort('timeout');
+    rejectRace?.(new SttNoResponseError(providerLabel, timeoutMs));
+  }, Math.max(10, timeoutMs));
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  try {
+    const workPromise = (async () => {
+      const res = await fetchImpl(url, { ...init, signal: internalCtrl.signal });
+      const bodyText = await res.text();
+      return { res, bodyText };
+    })();
+    return await Promise.race([workPromise, racePromise]);
+  } catch (err) {
+    if (err instanceof SttAbortedError || abortedByCaller || signal?.aborted) {
+      throw new SttAbortedError();
+    }
+    if (err instanceof SttNoResponseError || timedOut || isAbortOrTimeoutError(err)) {
+      throw new SttNoResponseError(providerLabel, timeoutMs);
+    }
+    const msg = err instanceof Error ? scrubSecretsText(err.message, allSecrets) : 'Network error';
+    throw new SttNoResponseError(
+      providerLabel,
+      timeoutMs,
+      `${providerLabel} STT no response (${msg}) — check your API key`,
+    );
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onCallerAbort);
+  }
 }
 
 const GEMINI_TRANSCRIBE_PROMPT =
@@ -606,7 +732,7 @@ export class GeminiSttAdapter implements SttAdapter {
       : `Gemini STT (${this.model}) — API key not set`;
   }
 
-  async transcribe(wavPath: string, lang: string): Promise<string> {
+  async transcribe(wavPath: string, lang: string, signal?: AbortSignal): Promise<string> {
     if (!this.apiKey) {
       throw new Error('Gemini API key is not configured. Set it in STT Engine Settings or GEMINI_API_KEY.');
     }
@@ -652,26 +778,22 @@ export class GeminiSttAdapter implements SttAdapter {
       };
     }
 
-    let res: Response;
-    try {
-      res = await this.fetchImpl(url, {
+    const { res, bodyText } = await fetchCloudSttText({
+      fetchImpl: this.fetchImpl,
+      url,
+      init: {
         method: 'POST',
         headers: {
           'x-goog-api-key': this.apiKey,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(requestBody),
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) {
-        throw new Error(`Gemini STT timed out after ${Math.round(this.timeoutMs / 1000)}s`);
-      }
-      const msg = err instanceof Error ? scrubSecretText(err.message, this.apiKey) : 'Network error';
-      throw new Error(`Gemini STT request failed: ${msg}`);
-    }
-
-    const bodyText = await res.text();
+      },
+      timeoutMs: this.timeoutMs,
+      providerLabel: 'Gemini',
+      secret: this.apiKey,
+      signal,
+    });
     if (!res.ok) {
       throw new Error(formatCloudHttpError('Gemini', res.status, res.statusText, bodyText, this.apiKey));
     }
@@ -713,7 +835,7 @@ export class OpenAiSttAdapter implements SttAdapter {
       : `OpenAI STT (${this.model}) — API key not set`;
   }
 
-  async transcribe(wavPath: string, lang: string): Promise<string> {
+  async transcribe(wavPath: string, lang: string, signal?: AbortSignal): Promise<string> {
     if (!this.apiKey) {
       throw new Error('OpenAI API key is not configured. Set it in STT Engine Settings or OPENAI_API_KEY.');
     }
@@ -735,25 +857,21 @@ export class OpenAiSttAdapter implements SttAdapter {
       }
     }
 
-    let res: Response;
-    try {
-      res = await this.fetchImpl('https://api.openai.com/v1/audio/transcriptions', {
+    const { res, bodyText } = await fetchCloudSttText({
+      fetchImpl: this.fetchImpl,
+      url: 'https://api.openai.com/v1/audio/transcriptions',
+      init: {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
         },
         body: form,
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) {
-        throw new Error(`OpenAI STT timed out after ${Math.round(this.timeoutMs / 1000)}s`);
-      }
-      const msg = err instanceof Error ? scrubSecretText(err.message, this.apiKey) : 'Network error';
-      throw new Error(`OpenAI STT request failed: ${msg}`);
-    }
-
-    const bodyText = await res.text();
+      },
+      timeoutMs: this.timeoutMs,
+      providerLabel: 'OpenAI',
+      secret: this.apiKey,
+      signal,
+    });
     if (!res.ok) {
       throw new Error(formatCloudHttpError('OpenAI', res.status, res.statusText, bodyText, this.apiKey));
     }
@@ -791,7 +909,7 @@ export class GroqSttAdapter implements SttAdapter {
       : `Groq STT (${this.model}) — API key not set`;
   }
 
-  async transcribe(wavPath: string, lang: string): Promise<string> {
+  async transcribe(wavPath: string, lang: string, signal?: AbortSignal): Promise<string> {
     if (!this.apiKey) {
       throw new Error('Groq API key is not configured. Set it in STT Engine Settings or GROQ_API_KEY.');
     }
@@ -809,25 +927,21 @@ export class GroqSttAdapter implements SttAdapter {
       }
     }
 
-    let res: Response;
-    try {
-      res = await this.fetchImpl(GROQ_STT_ENDPOINT, {
+    const { res, bodyText } = await fetchCloudSttText({
+      fetchImpl: this.fetchImpl,
+      url: GROQ_STT_ENDPOINT,
+      init: {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
         },
         body: form,
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) {
-        throw new Error(`Groq STT timed out after ${Math.round(this.timeoutMs / 1000)}s`);
-      }
-      const msg = err instanceof Error ? scrubSecretText(err.message, this.apiKey) : 'Network error';
-      throw new Error(`Groq STT request failed: ${msg}`);
-    }
-
-    const bodyText = await res.text();
+      },
+      timeoutMs: this.timeoutMs,
+      providerLabel: 'Groq',
+      secret: this.apiKey,
+      signal,
+    });
     if (!res.ok) {
       throw new Error(formatCloudHttpError('Groq', res.status, res.statusText, bodyText, this.apiKey));
     }
@@ -839,5 +953,367 @@ export class GroqSttAdapter implements SttAdapter {
       throw new Error('Groq STT returned invalid JSON response');
     }
     return typeof data.text === 'string' ? data.text.trim() : '';
+  }
+}
+
+export const ELEVENLABS_STT_ENDPOINT = 'https://api.elevenlabs.io/v1/speech-to-text';
+
+export class ElevenLabsSttAdapter implements SttAdapter {
+  readonly name = 'elevenlabs';
+  readonly available: boolean;
+  readonly detail: string;
+  private readonly apiKey: string;
+  private readonly model: string;
+
+  constructor(
+    model: string,
+    apiKey: string,
+    private readonly timeoutMs = CLOUD_STT_TIMEOUT_MS,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {
+    this.model = model.trim() || 'scribe_v3';
+    this.apiKey = apiKey.trim();
+    this.available = Boolean(this.apiKey);
+    this.detail = this.available
+      ? `ElevenLabs STT (${this.model})`
+      : `ElevenLabs STT (${this.model}) - API key not set`;
+  }
+
+  async transcribe(wavPath: string, lang: string, signal?: AbortSignal): Promise<string> {
+    if (!this.apiKey) {
+      throw new Error('ElevenLabs API key is not configured. Set it in STT Engine Settings or ELEVENLABS_API_KEY.');
+    }
+    const wavBytes = await fs.promises.readFile(wavPath);
+    const form = new FormData();
+    form.append('file', new Blob([wavBytes], { type: 'audio/wav' }), 'audio.wav');
+    form.append('model_id', this.model);
+    form.append('tag_audio_events', 'false');
+
+    const cleanLang = (lang ?? '').trim();
+    if (cleanLang && cleanLang.toLowerCase() !== 'auto') {
+      const isoLang = cleanLang.split(/[-_]/)[0].toLowerCase();
+      if (isoLang) {
+        form.append('language_code', isoLang);
+      }
+    }
+
+    const { res, bodyText } = await fetchCloudSttText({
+      fetchImpl: this.fetchImpl,
+      url: ELEVENLABS_STT_ENDPOINT,
+      init: {
+        method: 'POST',
+        headers: {
+          'xi-api-key': this.apiKey,
+        },
+        body: form,
+      },
+      timeoutMs: this.timeoutMs,
+      providerLabel: 'ElevenLabs',
+      secret: this.apiKey,
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(formatCloudHttpError('ElevenLabs', res.status, res.statusText, bodyText, this.apiKey));
+    }
+
+    let data: unknown;
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      throw new Error('ElevenLabs STT returned invalid JSON response');
+    }
+    if (!data || typeof data !== 'object') {
+      return '';
+    }
+    const { text, words } = data as { text?: unknown; words?: unknown };
+    const hasAudioEvent =
+      Array.isArray(words) &&
+      words.some(
+        (entry) =>
+          entry !== null &&
+          typeof entry === 'object' &&
+          (entry as { type?: unknown }).type === 'audio_event',
+      );
+    if (hasAudioEvent && Array.isArray(words)) {
+      return words
+        .filter(
+          (entry): entry is { type?: unknown; text: string } =>
+            entry !== null &&
+            typeof entry === 'object' &&
+            (entry as { type?: unknown }).type !== 'audio_event' &&
+            typeof (entry as { text?: unknown }).text === 'string',
+        )
+        .map((entry) => entry.text)
+        .join('')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+    }
+    return typeof text === 'string' ? text.trim() : '';
+  }
+}
+
+export const CLOVA_STT_ENDPOINT = 'https://naveropenapi.apigw.ntruss.com/recog/v1/stt';
+export const CLOVA_SPEECH_DEFAULT_INVOKE_URL = DEFAULT_CLOVA_SPEECH_INVOKE_URL;
+export const CLOVA_BOOSTINGS_MAX_LENGTH = 512;
+export const CLOVA_BOOSTINGS_MIN_KEYWORD_LENGTH = 3;
+
+export type ClovaLang = 'Kor' | 'Eng' | 'Jpn' | 'Chn';
+export type ClovaSttMode = 'speech' | 'csr' | 'unconfigured';
+
+export interface ClovaSttAdapterOptions {
+  speechSecretKey?: string;
+  speechInvokeUrl?: string;
+  boostings?: string;
+  csrClientId?: string;
+  csrClientSecret?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export function mapToClovaLang(lang: string): ClovaLang {
+  const trimmed = (lang ?? '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return 'Kor';
+  }
+  const primary = trimmed.split(/[-_]/)[0]?.toLowerCase() ?? '';
+  if (primary === 'ko') return 'Kor';
+  if (primary === 'en') return 'Eng';
+  if (primary === 'ja') return 'Jpn';
+  if (primary === 'zh') return 'Chn';
+  return 'Kor';
+}
+
+export function buildClovaSpeechEndpoint(invokeUrl?: string | null): string {
+  const validated = validateClovaSpeechInvokeUrl(invokeUrl ?? '');
+  const base = validated || DEFAULT_CLOVA_SPEECH_INVOKE_URL;
+  const parsed = new URL(base);
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  let finalPath: string;
+  if (cleanPath.endsWith('/recog/v1/stt')) {
+    finalPath = cleanPath;
+  } else if (cleanPath.endsWith('/recog/v1')) {
+    finalPath = `${cleanPath}/stt`;
+  } else {
+    finalPath = `${cleanPath}/recog/v1/stt`;
+  }
+  return `${parsed.origin}${finalPath}`;
+}
+
+export function formatClovaBoostings(raw?: string | null): string {
+  if (!raw) return '';
+  const keywords = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((w) => w.length >= CLOVA_BOOSTINGS_MIN_KEYWORD_LENGTH);
+  const selected: string[] = [];
+  let totalLen = 0;
+  for (const kw of keywords) {
+    const addedLen = selected.length === 0 ? kw.length : 1 + kw.length;
+    if (totalLen + addedLen > CLOVA_BOOSTINGS_MAX_LENGTH) {
+      break;
+    }
+    selected.push(kw);
+    totalLen += addedLen;
+  }
+  return selected.join('\t');
+}
+
+const CLOVA_ERROR_CODE_RE = /\b(STT00[0-7]|STT99[89])\b/i;
+
+function formatClovaHttpError(
+  status: number,
+  statusText: string,
+  bodyText: string,
+  secrets: readonly string[],
+  mode: 'speech' | 'csr',
+): string {
+  const detail = extractApiErrorMessage(bodyText, secrets);
+  const suffix = detail ? `: ${detail}` : '';
+  const codeMatch = bodyText.match(CLOVA_ERROR_CODE_RE);
+  const code = codeMatch ? codeMatch[1].toUpperCase() : null;
+  let msg: string;
+  switch (code) {
+    case 'STT000':
+      msg = `Naver CLOVA STT audio too large (${status} STT000: max 3 MB)${suffix}`;
+      break;
+    case 'STT001':
+      msg = `Naver CLOVA STT audio length exceeded (${status} STT001: max 60 seconds)${suffix}`;
+      break;
+    case 'STT002':
+      msg = `Naver CLOVA STT invalid content type (${status} STT002: expected application/octet-stream)${suffix}`;
+      break;
+    case 'STT003':
+      msg = `Naver CLOVA STT empty audio data (${status} STT003)${suffix}`;
+      break;
+    case 'STT004':
+      msg = `Naver CLOVA STT empty language parameter (${status} STT004)${suffix}`;
+      break;
+    case 'STT005':
+      msg = `Naver CLOVA STT invalid language parameter (${status} STT005)${suffix}`;
+      break;
+    case 'STT006':
+      msg = `Naver CLOVA STT audio pre-processing failed (${status} STT006: check wav/mp3/flac format)${suffix}`;
+      break;
+    case 'STT007':
+      msg = `Naver CLOVA STT audio too short (${status} STT007: must be longer than 400 ms)${suffix}`;
+      break;
+    case 'STT998':
+      msg = `Naver CLOVA STT recognition failed (${status} STT998)${suffix}`;
+      break;
+    case 'STT999':
+      msg = `Naver CLOVA STT internal server error (${status} STT999)${suffix}`;
+      break;
+    default:
+      if (mode === 'speech') {
+        if (status === 401) {
+          msg = `Naver CLOVA Speech STT authentication failed (401 Unauthorized) — check the Secret Key and Invoke URL (CLOVA Speech domain)${suffix}`;
+        } else if (status === 403) {
+          msg = `Naver CLOVA Speech STT access denied (403 Forbidden) — check the Secret Key and Invoke URL (CLOVA Speech domain)${suffix}`;
+        } else if (status === 400) {
+          msg = `Naver CLOVA Speech STT rejected the request (400 Bad Request)${suffix}`;
+        } else if (status === 429) {
+          msg = `Naver CLOVA Speech STT quota exceeded (429 Too Many Requests)${suffix}`;
+        } else {
+          msg = `Naver CLOVA Speech STT failed (${status}${statusText ? ` ${statusText}` : ''})${suffix}`;
+        }
+      } else if (status === 401) {
+        msg = `Naver CLOVA STT authentication failed (401 Unauthorized) — check your Client ID and Client Secret${suffix}`;
+      } else if (status === 403) {
+        msg = `Naver CLOVA STT access denied (403 Forbidden) — check your credentials and permissions${suffix}`;
+      } else if (status === 429) {
+        msg = `Naver CLOVA STT quota exceeded (429 Too Many Requests) — check quota and ensure CSR is enabled for the Application in the NAVER Cloud console${suffix}`;
+      } else {
+        msg = `Naver CLOVA STT failed (${status}${statusText ? ` ${statusText}` : ''})${suffix}`;
+      }
+      break;
+  }
+  return scrubSecretsText(msg, secrets);
+}
+
+export class ClovaSttAdapter implements SttAdapter {
+  readonly name = 'clova';
+  readonly mode: ClovaSttMode;
+  readonly available: boolean;
+  readonly detail: string;
+  private readonly speechSecretKey: string;
+  private readonly speechInvokeUrl: string;
+  private readonly speechEndpoint: string | null = null;
+  private readonly invokeUrlError: string | null = null;
+  private readonly boostings: string;
+  private readonly csrClientId: string;
+  private readonly csrClientSecret: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: ClovaSttAdapterOptions = {}) {
+    this.speechSecretKey = (options.speechSecretKey ?? '').trim();
+    this.speechInvokeUrl = (options.speechInvokeUrl ?? '').trim();
+    this.boostings = (options.boostings ?? '').trim();
+    this.csrClientId = (options.csrClientId ?? '').trim();
+    this.csrClientSecret = (options.csrClientSecret ?? '').trim();
+    this.timeoutMs = options.timeoutMs ?? CLOUD_STT_TIMEOUT_MS;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+
+    if (this.speechSecretKey) {
+      this.mode = 'speech';
+      try {
+        this.speechEndpoint = buildClovaSpeechEndpoint(this.speechInvokeUrl);
+        this.available = true;
+        this.detail = 'Naver CLOVA Speech';
+      } catch (err) {
+        this.invokeUrlError = err instanceof Error ? err.message : String(err);
+        this.available = false;
+        this.detail = `Naver CLOVA Speech - ${this.invokeUrlError}`;
+      }
+    } else if (this.csrClientId && this.csrClientSecret) {
+      this.mode = 'csr';
+      this.available = true;
+      this.detail = 'Naver CLOVA Speech (legacy CSR)';
+    } else {
+      this.mode = 'unconfigured';
+      this.available = false;
+      this.detail = 'Naver CLOVA Speech - credentials not set';
+    }
+  }
+
+  async transcribe(wavPath: string, lang: string, signal?: AbortSignal): Promise<string> {
+    const allSecrets = [this.speechSecretKey, this.csrClientId, this.csrClientSecret].filter(Boolean);
+    if (this.mode === 'unconfigured') {
+      throw new Error(
+        'Naver CLOVA Speech credentials are not configured. Set CLOVA_SPEECH_SECRET_KEY in .env or configure it in STT Engine Settings (or set legacy CLOVA_CSR_CLIENT_ID / CLOVA_CSR_CLIENT_SECRET).',
+      );
+    }
+
+    let res: Response;
+    let bodyText: string;
+
+    if (this.mode === 'speech') {
+      if (this.invokeUrlError || !this.speechEndpoint) {
+        throw new Error(this.invokeUrlError || 'Invalid CLOVA Speech Invoke URL');
+      }
+      const wavBytes = await fs.promises.readFile(wavPath);
+      const clovaLang = mapToClovaLang(lang);
+      const boostings = clovaLang === 'Kor' ? formatClovaBoostings(this.boostings) : '';
+      const url = boostings
+        ? `${this.speechEndpoint}?lang=${clovaLang}&boostings=${encodeURIComponent(boostings)}`
+        : `${this.speechEndpoint}?lang=${clovaLang}`;
+
+      ({ res, bodyText } = await fetchCloudSttText({
+        fetchImpl: this.fetchImpl,
+        url,
+        init: {
+          method: 'POST',
+          headers: {
+            'X-CLOVASPEECH-API-KEY': this.speechSecretKey,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: new Uint8Array(wavBytes),
+        },
+        timeoutMs: this.timeoutMs,
+        providerLabel: 'CLOVA',
+        secrets: allSecrets,
+        signal,
+      }));
+      if (!res.ok) {
+        throw new Error(formatClovaHttpError(res.status, res.statusText, bodyText, allSecrets, 'speech'));
+      }
+    } else {
+      const wavBytes = await fs.promises.readFile(wavPath);
+      const clovaLang = mapToClovaLang(lang);
+      const url = `${CLOVA_STT_ENDPOINT}?lang=${clovaLang}`;
+
+      ({ res, bodyText } = await fetchCloudSttText({
+        fetchImpl: this.fetchImpl,
+        url,
+        init: {
+          method: 'POST',
+          headers: {
+            'x-ncp-apigw-api-key-id': this.csrClientId,
+            'x-ncp-apigw-api-key': this.csrClientSecret,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: new Uint8Array(wavBytes),
+        },
+        timeoutMs: this.timeoutMs,
+        providerLabel: 'CLOVA',
+        secrets: allSecrets,
+        signal,
+      }));
+      if (!res.ok) {
+        throw new Error(formatClovaHttpError(res.status, res.statusText, bodyText, allSecrets, 'csr'));
+      }
+    }
+
+    let data: unknown;
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      throw new Error('Naver CLOVA STT returned invalid JSON response');
+    }
+    if (!data || typeof data !== 'object') {
+      return '';
+    }
+    const { text } = data as { text?: unknown };
+    return typeof text === 'string' ? text.trim() : '';
   }
 }

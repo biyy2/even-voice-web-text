@@ -12,6 +12,7 @@ export interface SiteProfile {
   submitKey?: string | null;
   submitWaitMs?: number;
   newChat?: string | null;
+  startUrl?: string | null;
   response: string[];
   streamingIndicator: string[];
   ignore: string[];
@@ -36,6 +37,7 @@ const DEFAULT_GENERIC: SiteProfile = {
   submitKey: 'Enter',
   submitWaitMs: 0,
   newChat: null,
+  startUrl: null,
   response: ['[aria-live="polite"]', 'main article', '[role="log"]', 'main'],
   streamingIndicator: ['button[aria-label*="Stop" i]', '[aria-busy="true"]'],
   ignore: ['button', 'nav', 'header', 'footer', 'svg', 'script', 'style'],
@@ -51,6 +53,19 @@ const DEFAULT_GENERIC: SiteProfile = {
 function asStringArray(value: unknown, fallback: string[]): string[] {
   if (!Array.isArray(value)) return [...fallback];
   return value.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+}
+
+function normalizeStartUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 function normalizeProfile(raw: Record<string, unknown>, isCustom: boolean): SiteProfile {
@@ -69,6 +84,7 @@ function normalizeProfile(raw: Record<string, unknown>, isCustom: boolean): Site
         ? Math.min(Math.round(raw.submitWaitMs), 5000)
         : 0,
     newChat: typeof raw.newChat === 'string' && raw.newChat.trim() ? raw.newChat.trim() : null,
+    startUrl: normalizeStartUrl(raw.startUrl),
     response: asStringArray(raw.response, DEFAULT_GENERIC.response),
     streamingIndicator: asStringArray(raw.streamingIndicator, DEFAULT_GENERIC.streamingIndicator),
     ignore: asStringArray(raw.ignore, DEFAULT_GENERIC.ignore),
@@ -487,6 +503,10 @@ export function saveCustomProfile(
           ? existingCustom.newChat.trim()
           : null
         : (base.newChat ?? null),
+    startUrl:
+      existingCustom && existingCustom.startUrl !== undefined
+        ? normalizeStartUrl(existingCustom.startUrl)
+        : normalizeStartUrl(base.startUrl),
     response:
       validatedResponse ??
       (existingCustom && Array.isArray(existingCustom.response)

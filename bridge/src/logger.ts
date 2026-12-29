@@ -1,9 +1,21 @@
-const SENSITIVE_KEY_RE = /pass|pwd|otp|totp|code|token|secret|pin|authorization|cookie|apikey|api_key|x-goog-api-key/i;
+const SENSITIVE_KEY_RE = /pass|pwd|otp|totp|code|token|secret|pin|authorization|cookie|apikey|api_key|x-goog-api-key|xi-api-key|x-clovaspeech-api-key|x-ncp-apigw-api-key-id|x-ncp-apigw-api-key|clova_speech_secret_key|clovaspeechsecretkey|clova_csr_client_id|clova_csr_client_secret|clovacsrclientid|clovacsrclientsecret/i;
 const BEARER_RE = /(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi;
 const X_GOOG_KEY_RE = /(x-goog-api-key["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]+/gi;
+const XI_API_KEY_RE = /(xi-api-key["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]+/gi;
+const X_CLOVASPEECH_KEY_RE = /(x-clovaspeech-api-key["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]+/gi;
+const X_NCP_KEY_RE = /(x-ncp-apigw-api-key(?:-id)?["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]+/gi;
+const CLOVA_SPEECH_CRED_RE = /((?:CLOVA_SPEECH_SECRET_KEY|clovaSpeechSecretKey)["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]+/gi;
+const CLOVA_CSR_CRED_RE = /((?:CLOVA_CSR_CLIENT_ID|CLOVA_CSR_CLIENT_SECRET|clovaCsrClientId|clovaCsrClientSecret)["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]+/gi;
 
 function redactString(value: string): string {
-  return value.replace(BEARER_RE, '$1[REDACTED]').replace(X_GOOG_KEY_RE, '$1[REDACTED]');
+  return value
+    .replace(BEARER_RE, '$1[REDACTED]')
+    .replace(X_GOOG_KEY_RE, '$1[REDACTED]')
+    .replace(XI_API_KEY_RE, '$1[REDACTED]')
+    .replace(X_CLOVASPEECH_KEY_RE, '$1[REDACTED]')
+    .replace(X_NCP_KEY_RE, '$1[REDACTED]')
+    .replace(CLOVA_SPEECH_CRED_RE, '$1[REDACTED]')
+    .replace(CLOVA_CSR_CRED_RE, '$1[REDACTED]');
 }
 
 export function redactValue(value: unknown, depth = 0): unknown {

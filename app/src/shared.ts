@@ -204,6 +204,18 @@ export interface HudGestureEventLike {
 }
 
 export function extractHudGestureEventType(event: HudGestureEventLike): number | null {
+  const candidates = [event.textEvent, event.listEvent, event.sysEvent];
+  for (const obj of candidates) {
+    if (obj && obj.eventType === 9) return 9;
+  }
+  for (const obj of candidates) {
+    if (obj && obj.eventType === 10) return 10;
+  }
+  for (const obj of candidates) {
+    if (obj && obj.eventType !== undefined && obj.eventType !== null) {
+      return normalizeEventType(obj.eventType);
+    }
+  }
   const inputObj = event.textEvent ?? event.listEvent ?? event.sysEvent;
   if (!inputObj) return null;
   if (
@@ -361,6 +373,7 @@ export const HUD_MENU_IDS = {
   NEW_CHAT: 1,
   RECENT_HISTORY: 2,
   SWITCH_SITE: 3,
+  TOGGLE_WHISPER: 4,
 } as const;
 
 export type HistoryScope = 'all' | 'site';
@@ -543,6 +556,7 @@ export interface HudMenuOptions {
   siteLabel?: string | null;
   siteUrl?: string | null;
   bookmarks?: readonly HudBookmarkLike[];
+  quietVoiceBoost?: boolean;
   maxUtf8Bytes?: number;
 }
 
@@ -563,6 +577,11 @@ export function getHudMenuItems(
   });
   const newChatLabel = t('hud.menu.newChat', undefined, locale);
   const switchSiteLabel = t('hud.menu.switchSite', undefined, locale);
+  const whisperLabel = t(
+    opts?.quietVoiceBoost ? 'hud.menu.whisperOn' : 'hud.menu.whisperOff',
+    undefined,
+    locale,
+  );
   return [
     {
       itemID: HUD_MENU_IDS.NEW_CHAT,
@@ -572,6 +591,10 @@ export function getHudMenuItems(
     {
       itemID: HUD_MENU_IDS.SWITCH_SITE,
       itemName: maxUtf8Bytes !== undefined ? truncateUtf8BytesSafe(switchSiteLabel, maxUtf8Bytes) : switchSiteLabel,
+    },
+    {
+      itemID: HUD_MENU_IDS.TOGGLE_WHISPER,
+      itemName: maxUtf8Bytes !== undefined ? truncateUtf8BytesSafe(whisperLabel, maxUtf8Bytes) : whisperLabel,
     },
   ];
 }
@@ -620,6 +643,79 @@ export function renderHudMenu(
   });
   const footer = t('hud.menu.footer', { index: idx + 1, total }, locale);
   return [header, ...rows, footer].join('\n');
+}
+
+export interface HudConfirmViewState {
+  transcript: string;
+  selectedIndex: 0 | 1;
+  sttDurationMs?: number | null;
+  sttProvider?: string | null;
+}
+
+export function createHudConfirmState(
+  transcript: string,
+  meta?: { sttDurationMs?: number | null; sttProvider?: string | null },
+): HudConfirmViewState {
+  return {
+    transcript,
+    selectedIndex: 0,
+    ...(meta?.sttDurationMs !== undefined ? { sttDurationMs: meta.sttDurationMs } : {}),
+    ...(meta?.sttProvider !== undefined ? { sttProvider: meta.sttProvider } : {}),
+  };
+}
+
+export function moveHudConfirmSelection(
+  state: HudConfirmViewState,
+  delta: number,
+): HudConfirmViewState {
+  const next = Math.max(0, Math.min(1, state.selectedIndex + delta)) as 0 | 1;
+  if (next === state.selectedIndex) return state;
+  return { ...state, selectedIndex: next };
+}
+
+export function renderHudConfirmPrompt(
+  state: HudConfirmViewState,
+  opts?: { maxCols?: number; maxLines?: number; locale?: Locale },
+): string {
+  const locale = opts?.locale;
+  const maxCols = opts?.maxCols ?? 42;
+  const maxLines = Math.max(4, opts?.maxLines ?? 6);
+  const header = truncateByDisplayWidth(t('hud.confirm.header', undefined, locale), maxCols);
+  const labels = [
+    t('hud.confirm.yes', undefined, locale),
+    t('hud.confirm.no', undefined, locale),
+  ];
+  const choiceRows = labels.map((label, i) => {
+    const prefix = i === state.selectedIndex ? `> ${i + 1}. ` : `  ${i + 1}. `;
+    const budget = Math.max(4, maxCols - stringDisplayWidth(prefix));
+    return `${prefix}${truncateByDisplayWidth(label, budget)}`;
+  });
+  const maxTranscriptLines = Math.max(1, maxLines - 1 - choiceRows.length);
+  const collapsed = state.transcript.replace(/\s+/g, ' ').trim();
+  const questionText = t('hud.qa.questionLine', { text: collapsed }, locale);
+  const wrapped = wrapTextForHud(questionText, maxCols).filter((line) => line.length > 0);
+  const lines = wrapped.length > 0 ? wrapped : [truncateByDisplayWidth(questionText, maxCols)];
+  let transcriptLines: string[];
+  if (lines.length > maxTranscriptLines) {
+    transcriptLines = lines.slice(0, maxTranscriptLines);
+    const lastIdx = transcriptLines.length - 1;
+    const lastLine = transcriptLines[lastIdx]!;
+    const ellipsis = '...';
+    const target = Math.max(0, maxCols - ellipsis.length);
+    let out = '';
+    let width = 0;
+    for (const ch of lastLine) {
+      const cw = charDisplayWidth(ch);
+      if (width + cw > target) break;
+      out += ch;
+      width += cw;
+    }
+    const trimmed = out.trimEnd();
+    transcriptLines[lastIdx] = trimmed ? `${trimmed}${ellipsis}` : ellipsis.slice(0, maxCols);
+  } else {
+    transcriptLines = lines;
+  }
+  return [header, ...transcriptLines, ...choiceRows].join('\n');
 }
 
 export interface HudSiteSessionLike {
@@ -844,21 +940,26 @@ export interface WebViewHistoryRowParts {
   siteName: string;
   promptText: string;
   rowText: string;
+  hidden: boolean;
+  hiddenBadge: string;
 }
 
 export function formatWebViewHistoryRow(
-  item: Pick<ReplyHistoryLike, 'prompt' | 'siteLabel' | 'url'>,
+  item: Pick<ReplyHistoryLike, 'prompt' | 'siteLabel' | 'url' | 'hidden'>,
   indexOneBased: number,
   bookmarks?: readonly HudBookmarkLike[],
   emptyQuestionText?: string,
+  locale?: Locale,
 ): WebViewHistoryRowParts {
   const num = Number.isFinite(indexOneBased) && indexOneBased >= 1 ? Math.floor(indexOneBased) : 1;
   const indexLabel = `${num}.`;
   const siteName = resolveHistoryBookmarkName(item, bookmarks);
-  const fallback = emptyQuestionText ?? t('history.emptyQuestion');
+  const fallback = emptyQuestionText ?? t('history.emptyQuestion', undefined, locale);
   const promptText = (item.prompt ?? '').replace(/\s+/g, ' ').trim() || fallback;
   const rowText = siteName ? `${indexLabel} ${siteName}  ${promptText}` : `${indexLabel} ${promptText}`;
-  return { indexLabel, siteName, promptText, rowText };
+  const hidden = item.hidden === true;
+  const hiddenBadge = hidden ? t('history.hiddenBadge', undefined, locale) : '';
+  return { indexLabel, siteName, promptText, rowText, hidden, hiddenBadge };
 }
 
 export function resolveSessionDisplayLabel(
@@ -1473,6 +1574,32 @@ export function getVisibleHistoryItems<T>(items: readonly T[], limit = DEFAULT_H
   return items.slice(0, normalizeHistoryLimit(limit));
 }
 
+export function filterVisibleHudHistoryItems<T extends { hidden?: boolean }>(
+  items: readonly T[],
+  limit = DEFAULT_HISTORY_LIMIT,
+): T[] {
+  const nonHidden = items.filter((item) => item.hidden !== true);
+  return getVisibleHistoryItems(nonHidden, limit);
+}
+
+export function getWebViewHistoryItems<T extends { hidden?: boolean }>(
+  items: readonly T[],
+  limit = DEFAULT_HISTORY_LIMIT,
+): T[] {
+  const maxVisible = normalizeHistoryLimit(limit);
+  let visibleCount = 0;
+  const out: T[] = [];
+  for (const item of items) {
+    if (item.hidden === true) {
+      out.push(item);
+    } else if (visibleCount < maxVisible) {
+      visibleCount += 1;
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export function toggleExpandedHistoryId(expandedIds: ReadonlySet<string>, id: string): Set<string> {
   const next = new Set(expandedIds);
   if (next.has(id)) {
@@ -1495,12 +1622,66 @@ export function pruneExpandedHistoryIds(
   return next;
 }
 
+export const DEFAULT_QUIET_VOICE_BOOST = false;
+
+export function normalizeQuietVoiceBoost(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === '1' || lower === 'true' || lower === 'yes') return true;
+    if (lower === '0' || lower === 'false' || lower === 'no') return false;
+  }
+  return DEFAULT_QUIET_VOICE_BOOST;
+}
+
+export const DEFAULT_CONFIRM_BEFORE_SEND = false;
+
+export function normalizeConfirmBeforeSend(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === '1' || lower === 'true' || lower === 'yes') return true;
+    if (lower === '0' || lower === 'false' || lower === 'no') return false;
+  }
+  return DEFAULT_CONFIRM_BEFORE_SEND;
+}
+
+export type QuietVoiceStt = 'default' | 'local' | 'gemini' | 'openai' | 'groq' | 'elevenlabs' | 'clova';
+export const QUIET_VOICE_STT_VALUES: readonly QuietVoiceStt[] = [
+  'elevenlabs',
+  'clova',
+  'gemini',
+  'openai',
+  'groq',
+  'local',
+  'default',
+];
+export const DEFAULT_QUIET_VOICE_STT: QuietVoiceStt = 'elevenlabs';
+
+export function normalizeQuietVoiceStt(value: unknown): QuietVoiceStt {
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    const found = QUIET_VOICE_STT_VALUES.find((v) => v === lower);
+    if (found) return found;
+  }
+  return DEFAULT_QUIET_VOICE_STT;
+}
+
+/** Provider to send as boostStt, or null when the normal engine should be used. */
+export function quietVoiceSttParam(value: unknown): string | null {
+  const v = normalizeQuietVoiceStt(value);
+  return v === 'default' ? null : v;
+}
+
 export interface StoredConfig {
   bridgeUrl: string;
   token: string;
   rememberToken: boolean;
   promptMode: 'concise' | 'detailed';
   whisperLang: string;
+  quietVoiceBoost: boolean;
+  quietVoiceStt: QuietVoiceStt;
+  confirmBeforeSend: boolean;
   historyLimit: number;
   historyScope: HistoryScope;
 }
@@ -1512,6 +1693,9 @@ export interface RawStoredConfig {
   micSource?: string;
   promptMode?: string;
   whisperLang?: string;
+  quietVoiceBoost?: string | boolean;
+  quietVoiceStt?: string;
+  confirmBeforeSend?: string | boolean;
   historyLimit?: string | number;
   historyScope?: string;
 }
@@ -1524,6 +1708,9 @@ export function parseStoredConfig(raw: RawStoredConfig): StoredConfig {
     rememberToken,
     promptMode: raw.promptMode === 'detailed' ? 'detailed' : 'concise',
     whisperLang: raw.whisperLang || 'auto',
+    quietVoiceBoost: normalizeQuietVoiceBoost(raw.quietVoiceBoost),
+    quietVoiceStt: normalizeQuietVoiceStt(raw.quietVoiceStt),
+    confirmBeforeSend: normalizeConfirmBeforeSend(raw.confirmBeforeSend),
     historyLimit: normalizeHistoryLimit(raw.historyLimit, DEFAULT_HISTORY_LIMIT),
     historyScope: normalizeHistoryScope(raw.historyScope),
   };
@@ -1547,6 +1734,7 @@ export interface ReplyHistoryLike {
   answer: string;
   pages?: string[];
   sources?: number | null;
+  hidden?: boolean;
 }
 
 export interface ReplyPromptResultLike {
@@ -1563,7 +1751,20 @@ export interface ReplyStatusEventLike {
   phase: string;
   message: string;
   ts: string;
+  code?: string | null;
   transcript?: string | null;
+}
+
+export function resolveBridgeErrorMessage(
+  code?: string | null,
+  fallbackMessage?: string | null,
+  locale?: Locale,
+): string {
+  if (code === 'stt_no_response') {
+    return t('error.sttNoResponse', undefined, locale);
+  }
+  const trimmed = (fallbackMessage ?? '').trim();
+  return trimmed || t('reply.detail.genericError', undefined, locale);
 }
 
 export interface SseReplyEventLike {
@@ -1782,7 +1983,8 @@ export function completeTypedPrompt(
   const sources = res.sources ?? null;
   const pages = resolveHudPages(answer, res.pages, sources);
   const pageIndex =
-    state.status === 'done' && state.answer === answer && state.pages.length === pages.length
+    (state.status === 'progress' && state.pages.length > 0) ||
+    (state.status === 'done' && state.answer === answer && state.pages.length === pages.length)
       ? clampPageIndex(state.pageIndex, pages.length)
       : 0;
   const statusDetail = formatReplyReadyDetail(pages.length);
@@ -1833,7 +2035,7 @@ export function applyStreamingProgress(
     statusDetail: t('reply.detail.receivingReply'),
     answer: text,
     pages,
-    pageIndex: Math.max(0, pages.length - 1),
+    pageIndex: clampPageIndex(state.pageIndex, pages.length),
   };
 }
 
@@ -2122,6 +2324,7 @@ export function applyStatusEvent(
 
   if (ev.phase === 'error') {
     const clearedFlags = { awaitingSseDone: false, pendingSseDoneHistory: false, sseSeenSending: false };
+    const resolvedMessage = resolveBridgeErrorMessage(ev.code, ev.message);
     if (
       state.activeRequestSeq !== null ||
       state.status === 'sending' ||
@@ -2134,7 +2337,7 @@ export function applyStatusEvent(
           ...clearedFlags,
           status: 'error',
           statusLabel: t('reply.status.error'),
-          statusDetail: ev.message || t('reply.detail.genericError'),
+          statusDetail: resolvedMessage,
         },
         shouldFetchHistory: false,
         shouldClearForNewChat: false,
@@ -2327,7 +2530,10 @@ export function applyHistoryResult(
     prompt: latest.prompt,
     answer: latest.answer,
     pages,
-    pageIndex: 0,
+    pageIndex:
+      state.status === 'progress' && state.pages.length > 0
+        ? clampPageIndex(state.pageIndex, pages.length)
+        : 0,
     sources,
     profile: latest.profile,
     siteLabel: latest.siteLabel || '',
@@ -2348,7 +2554,8 @@ export function applySseReplyEvent(state: ReplyViewState, ev: SseReplyEventLike)
   const sources = ev.sources ?? null;
   const pages = resolveHudPages(answer, ev.pages, sources);
   const pageIndex =
-    ev.id && ev.id === state.historyId && state.answer === answer
+    (state.status === 'progress' && state.pages.length > 0) ||
+    (ev.id && ev.id === state.historyId && state.answer === answer)
       ? clampPageIndex(state.pageIndex, pages.length)
       : 0;
   return {
@@ -2449,7 +2656,7 @@ export function resolveAutoRestoreUrl(opts: {
   return candidate;
 }
 
-export type SttProvider = 'local' | 'gemini' | 'openai' | 'groq';
+export type SttProvider = 'local' | 'gemini' | 'openai' | 'groq' | 'elevenlabs' | 'clova';
 export const DEFAULT_STT_PROVIDER: SttProvider = 'local';
 export const DEFAULT_GEMINI_STT_MODEL = 'gemini-transcribe-1';
 export const GEMINI_STT_MODELS = [
@@ -2471,6 +2678,56 @@ export const GROQ_STT_MODELS = [
   'whisper-large-v3-turbo',
   'whisper-large-v3',
 ] as const;
+export const DEFAULT_ELEVENLABS_STT_MODEL = 'scribe_v3';
+export const ELEVENLABS_STT_MODELS = [
+  'scribe_v3',
+] as const;
+export const DEFAULT_CLOVA_SPEECH_INVOKE_URL = 'https://clovaspeech-gw.ncloud.com';
+
+export function normalizeClovaInvokeUrlForInput(savedUrl?: string | null): string {
+  const trimmed = (savedUrl ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === DEFAULT_CLOVA_SPEECH_INVOKE_URL) return '';
+  return trimmed;
+}
+
+export interface ClovaSettingsPatchInput {
+  speechSecretKeyInput: string;
+  invokeUrlInput: string;
+  invokeUrlLoaded: string;
+  invokeUrlDirty: boolean;
+  boostingsInput: string;
+  boostingsLoaded: string;
+  boostingsDirty: boolean;
+  csrClientIdInput: string;
+  csrClientSecretInput: string;
+}
+
+export interface ClovaSettingsPatchFields {
+  clovaSpeechSecretKey?: string;
+  clovaSpeechInvokeUrl?: string;
+  clovaBoostings?: string;
+  clovaCsrClientId?: string;
+  clovaCsrClientSecret?: string;
+}
+
+export function buildClovaSettingsPatch(input: ClovaSettingsPatchInput): ClovaSettingsPatchFields {
+  const patch: ClovaSettingsPatchFields = {};
+  const secretKey = input.speechSecretKeyInput.trim();
+  if (secretKey) patch.clovaSpeechSecretKey = secretKey;
+  const invokeUrl = input.invokeUrlInput.trim();
+  if (input.invokeUrlDirty || invokeUrl !== input.invokeUrlLoaded) {
+    patch.clovaSpeechInvokeUrl = invokeUrl;
+  }
+  const boostings = input.boostingsInput.trim();
+  if (input.boostingsDirty || boostings !== input.boostingsLoaded) {
+    patch.clovaBoostings = boostings;
+  }
+  const csrId = input.csrClientIdInput.trim();
+  if (csrId) patch.clovaCsrClientId = csrId;
+  const csrSecret = input.csrClientSecretInput.trim();
+  if (csrSecret) patch.clovaCsrClientSecret = csrSecret;
+  return patch;
+}
 
 export function formatSttDuration(ms: number): string {
   const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
@@ -2482,6 +2739,8 @@ export function formatSttProviderLabel(provider?: string | null): string {
   if (lower === 'gemini') return 'Gemini';
   if (lower === 'openai') return 'OpenAI';
   if (lower === 'groq') return 'Groq';
+  if (lower === 'elevenlabs') return 'ElevenLabs';
+  if (lower === 'clova') return 'CLOVA';
   return 'Whisper';
 }
 
@@ -2631,6 +2890,49 @@ function truncateByDisplayWidth(text: string, maxCols: number): string {
   return trimmed ? `${trimmed}${ellipsis}` : ellipsis.slice(0, maxCols);
 }
 
+function compactHudHeaderState(stateLabel: string): string {
+  if (/\bSTT:/.test(stateLabel)) {
+    return stateLabel.replace(/\.\.\.\s*\(STT:/, ' (STT:');
+  }
+  const noParen = stateLabel.replace(/\s*[(\uFF08][^)\uFF09]*[)\uFF09]\s*$/, '').trim();
+  if (noParen && noParen !== stateLabel) return noParen;
+  const noColon = stateLabel.replace(/\s*:\s*.+$/, '').trim();
+  if (noColon && noColon !== stateLabel) return noColon;
+  const noEllipsis = stateLabel.replace(/\s*(?:\.{2,}|\u2026)\s*$/, '').trim();
+  if (noEllipsis && noEllipsis !== stateLabel) return noEllipsis;
+  return stateLabel;
+}
+
+function bareHudHeaderState(stateLabel: string): string {
+  const bare = compactHudHeaderState(stateLabel)
+    .replace(/\s*[(\uFF08][^)\uFF09]*[)\uFF09]\s*$/, '')
+    .replace(/\s*·\s*STT:.*$/, '')
+    .trim();
+  return bare || stateLabel;
+}
+
+function fitSiteWithTail(
+  site: string,
+  tail: string,
+  budget: number,
+  minTruncatedSiteCols: number,
+): string | null {
+  const tailWidth = stringDisplayWidth(tail);
+  const siteWidth = stringDisplayWidth(site);
+  if (siteWidth + tailWidth <= budget) {
+    return `${site}${tail}`;
+  }
+  const siteBudget = budget - tailWidth;
+  if (siteBudget >= minTruncatedSiteCols && siteWidth > siteBudget) {
+    const truncated = truncateByDisplayWidth(site, siteBudget);
+    const truncWidth = stringDisplayWidth(truncated);
+    if (truncated && truncated !== '...' && truncWidth >= 5 && truncWidth + tailWidth <= budget) {
+      return `${truncated}${tail}`;
+    }
+  }
+  return null;
+}
+
 export function formatHudHeader(opts: {
   site: string;
   connected: boolean;
@@ -2639,6 +2941,7 @@ export function formatHudHeader(opts: {
   maxCols?: number;
   showSttTime?: boolean;
   lastSttDurationMs?: number | null;
+  quietVoiceBoost?: boolean;
   locale?: Locale;
 }): string {
   const locale = opts.locale;
@@ -2665,15 +2968,59 @@ export function formatHudHeader(opts: {
               ? t('hud.header.state.readyTimed', { duration: timingStr }, locale)
               : t('hud.header.state.ready', undefined, locale)
             : t('hud.header.state.notPaired', undefined, locale);
+
+  if (typeof opts.quietVoiceBoost === 'boolean') {
+    const whisperLabel = t(
+      opts.quietVoiceBoost ? 'hud.header.whisper.on' : 'hud.header.whisper.off',
+      undefined,
+      locale,
+    );
+    if (maxCols <= 0) return '';
+    if (stringDisplayWidth(whisperLabel) >= maxCols) {
+      return truncateByDisplayWidth(whisperLabel, maxCols);
+    }
+    const sep = ' | ';
+    const whisperSuffix = `${sep}${whisperLabel}`;
+    const prefixBudget = maxCols - stringDisplayWidth(whisperSuffix);
+    if (prefixBudget <= 0) return whisperLabel;
+
+    const compactState = compactHudHeaderState(stateLabel);
+    const bareState = bareHudHeaderState(stateLabel);
+    const candidates: Array<[string, number]> = [
+      [`${sep}${modeLabel}${sep}${stateLabel}`, 8],
+      [`${sep}${modeLabel}${sep}${compactState}`, 8],
+      [`${sep}${modeLabel}${sep}${bareState}`, 8],
+      [`${sep}${stateLabel}`, 8],
+      [`${sep}${compactState}`, 8],
+      [`${sep}${bareState}`, 8],
+      [`${sep}${bareState}`, 5],
+    ];
+    for (const [tail, minCols] of candidates) {
+      const prefix = fitSiteWithTail(cleanSite, tail, prefixBudget, minCols);
+      if (prefix !== null) return `${prefix}${whisperSuffix}`;
+    }
+    for (const st of [stateLabel, compactState, bareState]) {
+      if (stringDisplayWidth(st) <= prefixBudget) {
+        return `${st}${whisperSuffix}`;
+      }
+    }
+    if (prefixBudget >= 6) {
+      const cutState = truncateByDisplayWidth(bareState, prefixBudget);
+      if (cutState && cutState !== '...' && stringDisplayWidth(cutState) <= prefixBudget) {
+        return `${cutState}${whisperSuffix}`;
+      }
+    }
+    return whisperLabel;
+  }
+
   const tail = ` | ${modeLabel} | ${stateLabel}`;
   if (stringDisplayWidth(cleanSite) + stringDisplayWidth(tail) <= maxCols) {
     return `${cleanSite}${tail}`;
   }
   const siteBudget = Math.max(0, maxCols - stringDisplayWidth(tail));
-  if (siteBudget === 0) {
-    return truncateByDisplayWidth(`${cleanSite}${tail}`, maxCols);
-  }
-  return `${truncateByDisplayWidth(cleanSite, siteBudget)}${tail}`;
+  return siteBudget === 0
+    ? truncateByDisplayWidth(`${cleanSite}${tail}`, maxCols)
+    : `${truncateByDisplayWidth(cleanSite, siteBudget)}${tail}`;
 }
 
 export function formatHudWaitingLine(elapsedSec: number, locale?: Locale): string {
@@ -2769,7 +3116,7 @@ export function createHudHistoryState(
 ): HudHistoryViewState {
   return {
     view: 'list',
-    items: getVisibleHistoryItems(items, limit),
+    items: filterVisibleHudHistoryItems(items, limit),
     selectedIndex: 0,
     windowStart: 0,
     detailPages: [],
@@ -2778,6 +3125,50 @@ export function createHudHistoryState(
     ...(opts?.scope !== undefined ? { scope: normalizeHistoryScope(opts.scope) } : {}),
     ...(opts?.siteLabel !== undefined && opts?.siteLabel !== null ? { siteLabel: opts.siteLabel } : {}),
     ...(opts?.siteUrl !== undefined && opts?.siteUrl !== null ? { siteUrl: opts.siteUrl } : {}),
+  };
+}
+
+export function refreshHudHistoryState(
+  prev: HudHistoryViewState,
+  items: readonly ReplyHistoryLike[],
+  limit = DEFAULT_HISTORY_LIMIT,
+  bookmarks?: readonly HudBookmarkLike[],
+  opts?: {
+    scope?: HistoryScope;
+    siteLabel?: string | null;
+    siteUrl?: string | null;
+    visibleRows?: number;
+  },
+): HudHistoryViewState {
+  const nextItems = filterVisibleHudHistoryItems(items, limit);
+  const rows = Math.max(1, opts?.visibleRows ?? HUD_HISTORY_VISIBLE_ROWS);
+  const maxIndex = Math.max(0, nextItems.length - 1);
+  const selectedIndex = nextItems.length === 0 ? 0 : Math.max(0, Math.min(maxIndex, prev.selectedIndex));
+  const maxWindowStart = Math.max(0, nextItems.length - rows);
+  let windowStart = Math.max(0, Math.min(maxWindowStart, prev.windowStart));
+  if (selectedIndex < windowStart) {
+    windowStart = selectedIndex;
+  } else if (selectedIndex >= windowStart + rows) {
+    windowStart = selectedIndex - rows + 1;
+  }
+  windowStart = Math.max(0, Math.min(maxWindowStart, windowStart));
+  const resolvedBookmarks = bookmarks ?? prev.bookmarks;
+  const resolvedScope = opts?.scope !== undefined ? normalizeHistoryScope(opts.scope) : prev.scope;
+  const resolvedSiteLabel =
+    opts?.siteLabel !== undefined && opts?.siteLabel !== null ? opts.siteLabel : prev.siteLabel;
+  const resolvedSiteUrl =
+    opts?.siteUrl !== undefined && opts?.siteUrl !== null ? opts.siteUrl : prev.siteUrl;
+  return {
+    view: 'list',
+    items: nextItems,
+    selectedIndex,
+    windowStart,
+    detailPages: [],
+    detailPageIndex: 0,
+    ...(resolvedBookmarks ? { bookmarks: resolvedBookmarks } : {}),
+    ...(resolvedScope !== undefined ? { scope: resolvedScope } : {}),
+    ...(resolvedSiteLabel !== undefined ? { siteLabel: resolvedSiteLabel } : {}),
+    ...(resolvedSiteUrl !== undefined ? { siteUrl: resolvedSiteUrl } : {}),
   };
 }
 
@@ -3314,6 +3705,38 @@ export class PromptModeSyncController {
       this.deps.onError?.(err);
       return this.deps.getMode();
     }
+  }
+}
+
+export interface QuietVoiceBoostSyncDeps {
+  getEnabled(): boolean;
+  setEnabled(enabled: boolean): void;
+  syncWebViewToggle(enabled: boolean): void;
+  saveLocalConfig(): Promise<void> | void;
+  refreshHud(): Promise<void> | void;
+}
+
+export class QuietVoiceBoostSync {
+  constructor(private readonly deps: QuietVoiceBoostSyncDeps) {}
+
+  async setFromWebView(enabled: boolean): Promise<boolean> {
+    const next = Boolean(enabled);
+    const changed = this.deps.getEnabled() !== next;
+    this.deps.setEnabled(next);
+    this.deps.syncWebViewToggle(next);
+    await this.deps.saveLocalConfig();
+    if (changed) {
+      await this.deps.refreshHud();
+    }
+    return next;
+  }
+
+  async toggleFromHud(): Promise<boolean> {
+    const next = !this.deps.getEnabled();
+    this.deps.setEnabled(next);
+    this.deps.syncWebViewToggle(next);
+    await this.deps.saveLocalConfig();
+    return next;
   }
 }
 

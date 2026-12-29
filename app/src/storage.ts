@@ -9,6 +9,9 @@ const KEYS = {
   rememberToken: 'evwt_remember_token',
   promptMode: 'evwt_prompt_mode',
   whisperLang: 'evwt_whisper_lang',
+  quietVoiceBoost: 'evwt_quiet_voice_boost',
+  quietVoiceStt: 'evwt_quiet_voice_stt',
+  confirmBeforeSend: 'evwt_confirm_before_send',
   historyLimit: 'evwt_history_limit',
   historyScope: 'evwt_history_scope',
 } as const;
@@ -57,12 +60,26 @@ export class AppStorage {
   }
 
   async loadConfig(): Promise<StoredConfig> {
-    const [bridgeUrl, token, rememberRaw, modeRaw, langRaw, historyLimitRaw, historyScopeRaw] = await Promise.all([
+    const [
+      bridgeUrl,
+      token,
+      rememberRaw,
+      modeRaw,
+      langRaw,
+      quietVoiceBoostRaw,
+      quietVoiceSttRaw,
+      confirmBeforeSendRaw,
+      historyLimitRaw,
+      historyScopeRaw,
+    ] = await Promise.all([
       this.get(KEYS.bridgeUrl),
       this.get(KEYS.token),
       this.get(KEYS.rememberToken),
       this.get(KEYS.promptMode),
       this.get(KEYS.whisperLang),
+      this.get(KEYS.quietVoiceBoost),
+      this.get(KEYS.quietVoiceStt),
+      this.get(KEYS.confirmBeforeSend),
       this.get(KEYS.historyLimit),
       this.get(KEYS.historyScope),
     ]);
@@ -72,6 +89,9 @@ export class AppStorage {
       rememberToken: rememberRaw,
       promptMode: modeRaw,
       whisperLang: langRaw,
+      quietVoiceBoost: quietVoiceBoostRaw,
+      quietVoiceStt: quietVoiceSttRaw,
+      confirmBeforeSend: confirmBeforeSendRaw,
       historyLimit: historyLimitRaw,
       historyScope: historyScopeRaw,
     });
@@ -84,6 +104,9 @@ export class AppStorage {
       this.set(KEYS.token, cfg.rememberToken ? cfg.token : ''),
       this.set(KEYS.promptMode, cfg.promptMode),
       this.set(KEYS.whisperLang, cfg.whisperLang),
+      this.set(KEYS.quietVoiceBoost, cfg.quietVoiceBoost ? '1' : '0'),
+      this.set(KEYS.quietVoiceStt, cfg.quietVoiceStt),
+      this.set(KEYS.confirmBeforeSend, cfg.confirmBeforeSend ? '1' : '0'),
       this.set(KEYS.historyLimit, String(cfg.historyLimit)),
       this.set(KEYS.historyScope, cfg.historyScope),
     ]);

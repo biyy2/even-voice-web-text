@@ -10,6 +10,7 @@ import {
   type HistoryItem,
   type OpenSessionResponse,
   type ProfileSummary,
+  type PromptResult,
   type SessionsResponse,
   type SessionSummary,
   type SttProvider,
@@ -28,6 +29,7 @@ import {
   beginMirrorPickRequest,
   beginMirrorPickSave,
   beginTypedPrompt,
+  buildClovaSettingsPatch,
   buildCustomProfileSavePayload,
   cancelMirrorPicker,
   clearReplyForNewChat,
@@ -35,6 +37,8 @@ import {
   copyTextWithFallback,
   createInitialMirrorPickerState,
   createInitialReplyState,
+  DEFAULT_CLOVA_SPEECH_INVOKE_URL,
+  DEFAULT_ELEVENLABS_STT_MODEL,
   DEFAULT_GEMINI_STT_MODEL,
   DEFAULT_GROQ_STT_MODEL,
   DEFAULT_HISTORY_LIMIT,
@@ -51,16 +55,19 @@ import {
   formatSttProviderLabel,
   formatWebViewHistoryRow,
   formatWebViewSttTiming,
+  ELEVENLABS_STT_MODELS,
   GEMINI_STT_MODELS,
   getHudPageDisplay,
   formatMirrorZoomPercent,
-  getVisibleHistoryItems,
+  getWebViewHistoryItems,
   GROQ_STT_MODELS,
   isBlankBrowserUrl,
   isMirrorPickerActive,
   mapZoomedTapToViewportCoords,
   markTypedPromptAuthRequired,
+  MAX_HISTORY_LIMIT,
   MirrorZoomGesture,
+  normalizeClovaInvokeUrlForInput,
   normalizeHistoryLimit,
   normalizeHistoryScope,
   normalizeKeepAliveSettings,
@@ -71,7 +78,10 @@ import {
   PreviewSyncController,
   PromptModeSyncController,
   pruneExpandedHistoryIds,
+  QuietVoiceBoostSync,
+  normalizeQuietVoiceStt,
   resolveAutoRestoreUrl,
+  resolveBridgeErrorMessage,
   resolveClearHistoryConfirmMessage,
   resolveConciseSuffixForSave,
   resolveConciseSuffixUiState,
@@ -139,13 +149,24 @@ export class PhoneControlUi {
   private geminiSttModel: string = DEFAULT_GEMINI_STT_MODEL;
   private openaiSttModel: string = DEFAULT_OPENAI_STT_MODEL;
   private groqSttModel: string = DEFAULT_GROQ_STT_MODEL;
+  private elevenlabsSttModel: string = DEFAULT_ELEVENLABS_STT_MODEL;
   private showSttTime = false;
   private hasGeminiApiKey = false;
   private hasOpenaiApiKey = false;
   private hasGroqApiKey = false;
+  private hasElevenlabsApiKey = false;
+  private hasClovaSpeechSecretKey = false;
+  private hasClovaCsrClientId = false;
+  private hasClovaCsrClientSecret = false;
+  private clovaSpeechInvokeUrl = '';
+  private clovaBoostings = '';
+  private clovaInvokeUrlDirty = false;
+  private clovaBoostingsDirty = false;
   private lastSttDurationMs: number | null = null;
   private lastSttProvider: string | null = null;
   private replyState: ReplyViewState = createInitialReplyState();
+  private lastRenderedReplyStatus: ReplyViewState['status'] = 'empty';
+  private lastRenderedReplyHadAnswer = false;
   private requestSeq = 0;
   private replyMutationSeq = 0;
   private historyFetchSeq = 0;
@@ -186,11 +207,14 @@ export class PhoneControlUi {
   private conciseSuffixDirty = false;
   private whisperLangDirty = false;
   private whisperLangSaveSeq = 0;
+  private pendingConfirmationTranscript: string | null = null;
+  private pendingConfirmationBusy = false;
   private webViewPollTimer: number | null = null;
   private webViewPollToken = 0;
   private webViewPollInFlight = false;
   private webViewPollDisabled = false;
   private readonly promptModeSync: PromptModeSyncController;
+  private readonly quietVoiceSync: QuietVoiceBoostSync;
 
   constructor(
     private readonly root: HTMLElement,
@@ -262,6 +286,18 @@ export class PhoneControlUi {
         );
       },
     });
+    this.quietVoiceSync = new QuietVoiceBoostSync({
+      getEnabled: () => this.cfg.quietVoiceBoost,
+      setEnabled: (enabled) => {
+        this.cfg.quietVoiceBoost = enabled;
+      },
+      syncWebViewToggle: (enabled) => {
+        const quietVoiceCb = this.root.querySelector<HTMLInputElement>('#set-quiet-voice-boost');
+        if (quietVoiceCb) quietVoiceCb.checked = enabled;
+      },
+      saveLocalConfig: () => this.storage.saveConfig(this.cfg),
+      refreshHud: () => this.hud?.refreshForQuietVoiceBoost().catch(() => {}),
+    });
   }
 
   getActiveSessionId(): string | null {
@@ -329,6 +365,92 @@ export class PhoneControlUi {
 
   getWhisperLang(): string {
     return this.cfg.whisperLang;
+  }
+
+  getQuietVoiceStt(): string {
+    return this.cfg.quietVoiceStt;
+  }
+
+  getQuietVoiceBoost(): boolean {
+    return this.cfg.quietVoiceBoost;
+  }
+
+  getConfirmBeforeSend(): boolean {
+    return this.cfg.confirmBeforeSend;
+  }
+
+  setPendingConfirmation(
+    pending: { transcript: string } | null,
+    reason?: 'confirmed' | 'discarded' | 'cleared',
+  ): void {
+    if (pending) {
+      this.pendingConfirmationTranscript = pending.transcript;
+      this.pendingConfirmationBusy = false;
+      this.replyMutationSeq += 1;
+      this.replyState = {
+        ...this.replyState,
+        status: 'progress',
+        statusLabel: t('confirm.statusBadge'),
+        statusDetail: t('confirm.webTitle'),
+        prompt: pending.transcript,
+        answer: '',
+        pages: [],
+        pageIndex: 0,
+        sources: null,
+        historyId: null,
+        pinnedHistoryId: null,
+        origin: 'sse',
+      };
+      this.renderReplyCard();
+      return;
+    }
+    const prevTranscript = this.pendingConfirmationTranscript;
+    this.pendingConfirmationTranscript = null;
+    this.pendingConfirmationBusy = false;
+    if (reason === 'confirmed' && prevTranscript) {
+      this.replyMutationSeq += 1;
+      this.replyState = {
+        ...this.replyState,
+        status: 'sending',
+        statusLabel: t('reply.status.sending'),
+        statusDetail: t('reply.detail.sendingPrompt'),
+        prompt: prevTranscript,
+        answer: '',
+        pages: [],
+        pageIndex: 0,
+        sources: null,
+        historyId: null,
+        pinnedHistoryId: null,
+        origin: 'sse',
+      };
+    } else if (reason === 'discarded') {
+      this.replyMutationSeq += 1;
+      this.replyState = {
+        ...this.replyState,
+        status: 'empty',
+        statusLabel: t('reply.status.ready'),
+        statusDetail: t('confirm.discarded'),
+        prompt: '',
+        answer: '',
+        pages: [],
+        pageIndex: 0,
+        sources: null,
+        historyId: null,
+        pinnedHistoryId: null,
+        origin: 'none',
+      };
+      this.setStatusMessage(t('confirm.discarded'));
+    }
+    this.renderReplyCard();
+  }
+
+  handleConfirmedHudReply(_res: PromptResult): void {
+    void this.refreshHistory('sse_done');
+    void this.activeMirrorSync().refreshAfterAction();
+  }
+
+  toggleQuietVoiceBoostFromHud(): Promise<boolean> {
+    return this.quietVoiceSync.toggleFromHud();
   }
 
   getHistoryLimit(): number {
@@ -628,6 +750,13 @@ export class PhoneControlUi {
           <div class="reply-section">
             <div class="reply-section-label" data-i18n="reply.label.prompt">${esc(t('reply.label.prompt'))}</div>
             <div id="reply-prompt" class="reply-prompt-box muted"></div>
+            <div id="confirm-prompt-bar" class="confirm-prompt-bar" hidden>
+              <span class="small confirm-prompt-title" data-i18n="confirm.webTitle">${esc(t('confirm.webTitle'))}</span>
+              <div class="confirm-prompt-actions">
+                <button id="btn-confirm-send-yes" type="button" class="btn-primary btn-compact" data-i18n="hud.confirm.yes">${esc(t('hud.confirm.yes'))}</button>
+                <button id="btn-confirm-send-no" type="button" class="btn-secondary btn-compact" data-i18n="hud.confirm.no">${esc(t('hud.confirm.no'))}</button>
+              </div>
+            </div>
           </div>
 
           <div class="reply-section">
@@ -719,6 +848,30 @@ export class PhoneControlUi {
               <span data-i18n="settings.keepAliveReloadHours.label">${esc(t('settings.keepAliveReloadHours.label'))}</span>
               <input id="set-keepalive-reload-hours" type="number" min="1" max="24" step="1" value="1" />
             </label>
+            <label class="checkbox-row">
+              <input id="set-confirm-before-send" type="checkbox" ${this.cfg.confirmBeforeSend ? 'checked' : ''} />
+              <span data-i18n="settings.confirmBeforeSend.label">${esc(t('settings.confirmBeforeSend.label'))}</span>
+            </label>
+            <div class="quiet-voice-block">
+              <label class="checkbox-row">
+                <input id="set-quiet-voice-boost" type="checkbox" ${this.cfg.quietVoiceBoost ? 'checked' : ''} />
+                <span data-i18n="settings.quietVoiceBoost.label">${esc(t('settings.quietVoiceBoost.label'))}</span>
+              </label>
+              <p class="small muted quiet-voice-hint" data-i18n="settings.quietVoiceBoost.hint">${esc(t('settings.quietVoiceBoost.hint'))}</p>
+              <p class="small quiet-voice-warning" data-i18n="settings.quietVoiceBoost.warning">${esc(t('settings.quietVoiceBoost.warning'))}</p>
+              <label class="quiet-voice-stt">
+                <span data-i18n="settings.quietVoiceStt.label">${esc(t('settings.quietVoiceStt.label'))}</span>
+                <select id="set-quiet-voice-stt">
+                  <option value="elevenlabs" ${this.cfg.quietVoiceStt === 'elevenlabs' ? 'selected' : ''}>ElevenLabs Scribe</option>
+                  <option value="clova" ${this.cfg.quietVoiceStt === 'clova' ? 'selected' : ''}>Naver CLOVA Speech</option>
+                  <option value="gemini" ${this.cfg.quietVoiceStt === 'gemini' ? 'selected' : ''}>Google Gemini</option>
+                  <option value="openai" ${this.cfg.quietVoiceStt === 'openai' ? 'selected' : ''}>OpenAI</option>
+                  <option value="groq" ${this.cfg.quietVoiceStt === 'groq' ? 'selected' : ''}>Groq Whisper</option>
+                  <option value="local" data-i18n="settings.stt.providerLocal" ${this.cfg.quietVoiceStt === 'local' ? 'selected' : ''}>${esc(t('settings.stt.providerLocal'))}</option>
+                  <option value="default" data-i18n="settings.quietVoiceStt.sameAsDefault" ${this.cfg.quietVoiceStt === 'default' ? 'selected' : ''}>${esc(t('settings.quietVoiceStt.sameAsDefault'))}</option>
+                </select>
+              </label>
+            </div>
             <details class="details stt-details" id="stt-settings-details">
               <summary class="stt-summary">
                 <span data-i18n="settings.stt.sectionTitle">${esc(t('settings.stt.sectionTitle'))}</span>
@@ -732,6 +885,8 @@ export class PhoneControlUi {
                     <option value="gemini">Google Gemini</option>
                     <option value="openai">OpenAI</option>
                     <option value="groq">Groq Whisper</option>
+                    <option value="elevenlabs">ElevenLabs Scribe</option>
+                    <option value="clova">Naver CLOVA Speech</option>
                   </select>
                 </label>
 
@@ -811,6 +966,77 @@ export class PhoneControlUi {
                   </div>
                 </div>
 
+                <div id="stt-elevenlabs-section" class="stack" hidden>
+                  <label>
+                    <span data-i18n="settings.stt.elevenlabsModelLabel">${esc(t('settings.stt.elevenlabsModelLabel'))}</span>
+                    <select id="set-elevenlabs-model">
+                      ${ELEVENLABS_STT_MODELS.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}
+                      <option value="__custom__" data-i18n="settings.stt.customModelOption">${esc(t('settings.stt.customModelOption'))}</option>
+                    </select>
+                  </label>
+                  <label id="set-elevenlabs-model-custom-wrap" hidden>
+                    <span data-i18n="settings.stt.customElevenlabsModelLabel">${esc(t('settings.stt.customElevenlabsModelLabel'))}</span>
+                    <input id="set-elevenlabs-model-custom" type="text" placeholder="scribe_v3" autocomplete="off" />
+                  </label>
+                  <div class="stack stt-key-block">
+                    <div class="stt-key-header">
+                      <label for="set-elevenlabs-key" class="stt-key-label" data-i18n="settings.stt.elevenlabsApiKeyLabel">${esc(t('settings.stt.elevenlabsApiKeyLabel'))}</label>
+                      <div class="stt-key-actions">
+                        <span id="elevenlabs-key-badge" class="badge badge-off">${esc(t('settings.stt.keyNotSet'))}</span>
+                        <button id="btn-clear-elevenlabs-key" type="button" class="btn-small" data-i18n="settings.stt.clearKey" disabled>${esc(t('settings.stt.clearKey'))}</button>
+                      </div>
+                    </div>
+                    <input id="set-elevenlabs-key" type="password" data-i18n-placeholder="settings.stt.apiKeyPlaceholder" placeholder="${esc(t('settings.stt.apiKeyPlaceholder'))}" autocomplete="off" />
+                  </div>
+                </div>
+
+                <div id="stt-clova-section" class="stack" hidden>
+                  <div class="stack stt-key-block">
+                    <div class="stt-key-header">
+                      <label for="set-clova-speech-secret-key" class="stt-key-label" data-i18n="settings.stt.clovaSpeechSecretKeyLabel">${esc(t('settings.stt.clovaSpeechSecretKeyLabel'))}</label>
+                      <div class="stt-key-actions">
+                        <span id="clova-speech-secret-key-badge" class="badge badge-off">${esc(t('settings.stt.keyNotSet'))}</span>
+                        <button id="btn-clear-clova-speech-secret-key" type="button" class="btn-small" data-i18n="settings.stt.clearKey" disabled>${esc(t('settings.stt.clearKey'))}</button>
+                      </div>
+                    </div>
+                    <input id="set-clova-speech-secret-key" type="password" data-i18n-placeholder="settings.stt.apiKeyPlaceholder" placeholder="${esc(t('settings.stt.apiKeyPlaceholder'))}" autocomplete="off" />
+                  </div>
+                  <label>
+                    <span data-i18n="settings.stt.clovaInvokeUrlLabel">${esc(t('settings.stt.clovaInvokeUrlLabel'))}</span>
+                    <input id="set-clova-invoke-url" type="text" placeholder="${esc(DEFAULT_CLOVA_SPEECH_INVOKE_URL)}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                  </label>
+                  <label>
+                    <span data-i18n="settings.stt.clovaBoostingsLabel">${esc(t('settings.stt.clovaBoostingsLabel'))}</span>
+                    <input id="set-clova-boostings" type="text" data-i18n-placeholder="settings.stt.clovaBoostingsPlaceholder" placeholder="${esc(t('settings.stt.clovaBoostingsPlaceholder'))}" autocomplete="off" />
+                    <span class="small muted" data-i18n="settings.stt.clovaBoostingsHint">${esc(t('settings.stt.clovaBoostingsHint'))}</span>
+                  </label>
+                  <details class="details stt-legacy-details" id="stt-clova-legacy-details">
+                    <summary data-i18n="settings.stt.clovaLegacyCsrSummary">${esc(t('settings.stt.clovaLegacyCsrSummary'))}</summary>
+                    <div class="stack">
+                      <div class="stack stt-key-block">
+                        <div class="stt-key-header">
+                          <label for="set-clova-client-id" class="stt-key-label" data-i18n="settings.stt.clovaClientIdLabel">${esc(t('settings.stt.clovaClientIdLabel'))}</label>
+                          <div class="stt-key-actions">
+                            <span id="clova-client-id-badge" class="badge badge-off">${esc(t('settings.stt.keyNotSet'))}</span>
+                            <button id="btn-clear-clova-client-id" type="button" class="btn-small" data-i18n="settings.stt.clearKey" disabled>${esc(t('settings.stt.clearKey'))}</button>
+                          </div>
+                        </div>
+                        <input id="set-clova-client-id" type="text" data-i18n-placeholder="settings.stt.apiKeyPlaceholder" placeholder="${esc(t('settings.stt.apiKeyPlaceholder'))}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                      </div>
+                      <div class="stack stt-key-block">
+                        <div class="stt-key-header">
+                          <label for="set-clova-client-secret" class="stt-key-label" data-i18n="settings.stt.clovaClientSecretLabel">${esc(t('settings.stt.clovaClientSecretLabel'))}</label>
+                          <div class="stt-key-actions">
+                            <span id="clova-client-secret-badge" class="badge badge-off">${esc(t('settings.stt.keyNotSet'))}</span>
+                            <button id="btn-clear-clova-client-secret" type="button" class="btn-small" data-i18n="settings.stt.clearKey" disabled>${esc(t('settings.stt.clearKey'))}</button>
+                          </div>
+                        </div>
+                        <input id="set-clova-client-secret" type="password" data-i18n-placeholder="settings.stt.apiKeyPlaceholder" placeholder="${esc(t('settings.stt.apiKeyPlaceholder'))}" autocomplete="off" />
+                      </div>
+                    </div>
+                  </details>
+                </div>
+
                 <label class="checkbox-row">
                   <input id="set-show-stt-time" type="checkbox" />
                   <span data-i18n="settings.stt.showTimeLabel">${esc(t('settings.stt.showTimeLabel'))}</span>
@@ -842,6 +1068,18 @@ export class PhoneControlUi {
           </div>
           <div id="history-list" class="history-list"></div>
         </section>
+
+        <div id="history-delete-dialog" class="history-delete-dialog" role="dialog" aria-modal="true" aria-labelledby="history-delete-dialog-title" hidden>
+          <div class="history-delete-dialog-card">
+            <h3 id="history-delete-dialog-title" data-i18n="history.deleteConfirmTitle">${esc(t('history.deleteConfirmTitle'))}</h3>
+            <p id="history-delete-dialog-prompt" class="small" data-i18n="history.deleteConfirmPrompt">${esc(t('history.deleteConfirmPrompt'))}</p>
+            <div id="history-delete-dialog-preview" class="history-delete-dialog-preview"></div>
+            <div class="history-delete-dialog-actions">
+              <button id="btn-delete-history-no" type="button" class="btn-small" data-i18n="action.cancel">${esc(t('action.cancel'))}</button>
+              <button id="btn-delete-history-yes" type="button" class="btn-small btn-danger" data-i18n="history.confirmDelete">${esc(t('history.confirmDelete'))}</button>
+            </div>
+          </div>
+        </div>
       </main>
     `;
 
@@ -906,6 +1144,13 @@ export class PhoneControlUi {
       this.conciseSuffixState = updateConciseSuffixForLanguage(this.conciseSuffixState, this.cfg.whisperLang);
       this.syncConciseSuffixControl({ preserveFocused: true });
     }
+    if (this.pendingConfirmationTranscript !== null) {
+      this.replyState = {
+        ...this.replyState,
+        statusLabel: t('confirm.statusBadge'),
+        statusDetail: t('confirm.webTitle'),
+      };
+    }
     this.syncControls();
     this.syncSttKeyBadges();
     this.renderProfiles();
@@ -968,6 +1213,18 @@ export class PhoneControlUi {
     if (scopeSel && document.activeElement !== scopeSel) {
       scopeSel.value = this.cfg.historyScope;
     }
+    const confirmBeforeSendCb = this.root.querySelector<HTMLInputElement>('#set-confirm-before-send');
+    if (confirmBeforeSendCb && document.activeElement !== confirmBeforeSendCb) {
+      confirmBeforeSendCb.checked = this.cfg.confirmBeforeSend;
+    }
+    const quietVoiceCb = this.root.querySelector<HTMLInputElement>('#set-quiet-voice-boost');
+    if (quietVoiceCb && document.activeElement !== quietVoiceCb) {
+      quietVoiceCb.checked = this.cfg.quietVoiceBoost;
+    }
+    const quietVoiceSttSel = this.root.querySelector<HTMLSelectElement>('#set-quiet-voice-stt');
+    if (quietVoiceSttSel && document.activeElement !== quietVoiceSttSel) {
+      quietVoiceSttSel.value = this.cfg.quietVoiceStt;
+    }
     const badge = this.root.querySelector('#conn-badge');
     if (badge) {
       badge.textContent = this.connected ? t('status.badge.connected') : t('status.badge.offline');
@@ -1003,7 +1260,7 @@ export class PhoneControlUi {
   private getSelectedSttProviderFromUi(): SttProvider {
     const sel = this.root.querySelector<HTMLSelectElement>('#set-stt-provider');
     const val = sel?.value;
-    if (val === 'gemini' || val === 'openai' || val === 'groq' || val === 'local') return val;
+    if (val === 'gemini' || val === 'openai' || val === 'groq' || val === 'elevenlabs' || val === 'clova' || val === 'local') return val;
     return this.sttProvider;
   }
 
@@ -1026,10 +1283,14 @@ export class PhoneControlUi {
     const geminiSec = this.root.querySelector<HTMLElement>('#stt-gemini-section');
     const openaiSec = this.root.querySelector<HTMLElement>('#stt-openai-section');
     const groqSec = this.root.querySelector<HTMLElement>('#stt-groq-section');
+    const elevenlabsSec = this.root.querySelector<HTMLElement>('#stt-elevenlabs-section');
+    const clovaSec = this.root.querySelector<HTMLElement>('#stt-clova-section');
     if (localInfo) localInfo.hidden = provider !== 'local';
     if (geminiSec) geminiSec.hidden = provider !== 'gemini';
     if (openaiSec) openaiSec.hidden = provider !== 'openai';
     if (groqSec) groqSec.hidden = provider !== 'groq';
+    if (elevenlabsSec) elevenlabsSec.hidden = provider !== 'elevenlabs';
+    if (clovaSec) clovaSec.hidden = provider !== 'clova';
     this.syncSttSummaryBadge();
   }
 
@@ -1047,6 +1308,15 @@ export class PhoneControlUi {
     } else if (provider === 'groq') {
       const model = this.getSelectedModelFromUi('set-groq-model', 'set-groq-model-custom', this.groqSttModel);
       label = `Groq · ${model}`;
+    } else if (provider === 'elevenlabs') {
+      const model = this.getSelectedModelFromUi(
+        'set-elevenlabs-model',
+        'set-elevenlabs-model-custom',
+        this.elevenlabsSttModel,
+      );
+      label = `ElevenLabs · ${model}`;
+    } else if (provider === 'clova') {
+      label = 'Naver CLOVA Speech';
     }
     if (badge.textContent !== label) badge.textContent = label;
   }
@@ -1075,6 +1345,46 @@ export class PhoneControlUi {
       groqBadge.className = `badge ${this.hasGroqApiKey ? 'badge-on' : 'badge-off'}`;
     }
     if (groqClearBtn) groqClearBtn.disabled = !this.hasGroqApiKey;
+
+    const elevenlabsBadge = this.root.querySelector<HTMLElement>('#elevenlabs-key-badge');
+    const elevenlabsClearBtn = this.root.querySelector<HTMLButtonElement>('#btn-clear-elevenlabs-key');
+    if (elevenlabsBadge) {
+      elevenlabsBadge.textContent = this.hasElevenlabsApiKey
+        ? t('settings.stt.keySaved')
+        : t('settings.stt.keyNotSet');
+      elevenlabsBadge.className = `badge ${this.hasElevenlabsApiKey ? 'badge-on' : 'badge-off'}`;
+    }
+    if (elevenlabsClearBtn) elevenlabsClearBtn.disabled = !this.hasElevenlabsApiKey;
+
+    const clovaSpeechSecretBadge = this.root.querySelector<HTMLElement>('#clova-speech-secret-key-badge');
+    const clovaSpeechSecretClearBtn = this.root.querySelector<HTMLButtonElement>('#btn-clear-clova-speech-secret-key');
+    if (clovaSpeechSecretBadge) {
+      clovaSpeechSecretBadge.textContent = this.hasClovaSpeechSecretKey
+        ? t('settings.stt.keySaved')
+        : t('settings.stt.keyNotSet');
+      clovaSpeechSecretBadge.className = `badge ${this.hasClovaSpeechSecretKey ? 'badge-on' : 'badge-off'}`;
+    }
+    if (clovaSpeechSecretClearBtn) clovaSpeechSecretClearBtn.disabled = !this.hasClovaSpeechSecretKey;
+
+    const clovaIdBadge = this.root.querySelector<HTMLElement>('#clova-client-id-badge');
+    const clovaIdClearBtn = this.root.querySelector<HTMLButtonElement>('#btn-clear-clova-client-id');
+    if (clovaIdBadge) {
+      clovaIdBadge.textContent = this.hasClovaCsrClientId
+        ? t('settings.stt.keySaved')
+        : t('settings.stt.keyNotSet');
+      clovaIdBadge.className = `badge ${this.hasClovaCsrClientId ? 'badge-on' : 'badge-off'}`;
+    }
+    if (clovaIdClearBtn) clovaIdClearBtn.disabled = !this.hasClovaCsrClientId;
+
+    const clovaSecretBadge = this.root.querySelector<HTMLElement>('#clova-client-secret-badge');
+    const clovaSecretClearBtn = this.root.querySelector<HTMLButtonElement>('#btn-clear-clova-client-secret');
+    if (clovaSecretBadge) {
+      clovaSecretBadge.textContent = this.hasClovaCsrClientSecret
+        ? t('settings.stt.keySaved')
+        : t('settings.stt.keyNotSet');
+      clovaSecretBadge.className = `badge ${this.hasClovaCsrClientSecret ? 'badge-on' : 'badge-off'}`;
+    }
+    if (clovaSecretClearBtn) clovaSecretClearBtn.disabled = !this.hasClovaCsrClientSecret;
   }
 
   private setModelSelectValue(
@@ -1110,7 +1420,9 @@ export class PhoneControlUi {
       settings?.sttProvider === 'local' ||
       settings?.sttProvider === 'gemini' ||
       settings?.sttProvider === 'openai' ||
-      settings?.sttProvider === 'groq'
+      settings?.sttProvider === 'groq' ||
+      settings?.sttProvider === 'elevenlabs' ||
+      settings?.sttProvider === 'clova'
     ) {
       this.sttProvider = settings.sttProvider;
     }
@@ -1123,6 +1435,9 @@ export class PhoneControlUi {
     if (typeof settings?.groqSttModel === 'string' && settings.groqSttModel.trim()) {
       this.groqSttModel = settings.groqSttModel.trim();
     }
+    if (typeof settings?.elevenlabsSttModel === 'string' && settings.elevenlabsSttModel.trim()) {
+      this.elevenlabsSttModel = settings.elevenlabsSttModel.trim();
+    }
     if (typeof settings?.showSttTime === 'boolean') {
       this.showSttTime = settings.showSttTime;
     }
@@ -1134,6 +1449,24 @@ export class PhoneControlUi {
     }
     if (typeof settings?.hasGroqApiKey === 'boolean') {
       this.hasGroqApiKey = settings.hasGroqApiKey;
+    }
+    if (typeof settings?.hasElevenlabsApiKey === 'boolean') {
+      this.hasElevenlabsApiKey = settings.hasElevenlabsApiKey;
+    }
+    if (typeof settings?.hasClovaSpeechSecretKey === 'boolean') {
+      this.hasClovaSpeechSecretKey = settings.hasClovaSpeechSecretKey;
+    }
+    if (typeof settings?.hasClovaCsrClientId === 'boolean') {
+      this.hasClovaCsrClientId = settings.hasClovaCsrClientId;
+    }
+    if (typeof settings?.hasClovaCsrClientSecret === 'boolean') {
+      this.hasClovaCsrClientSecret = settings.hasClovaCsrClientSecret;
+    }
+    if (settings && 'clovaSpeechInvokeUrl' in settings) {
+      this.clovaSpeechInvokeUrl = normalizeClovaInvokeUrlForInput(settings.clovaSpeechInvokeUrl);
+    }
+    if (settings && 'clovaBoostings' in settings) {
+      this.clovaBoostings = typeof settings.clovaBoostings === 'string' ? settings.clovaBoostings.trim() : '';
     }
 
     if (!editingInsideStt) {
@@ -1161,9 +1494,25 @@ export class PhoneControlUi {
         GROQ_STT_MODELS,
         this.groqSttModel,
       );
+      this.setModelSelectValue(
+        'set-elevenlabs-model',
+        'set-elevenlabs-model-custom-wrap',
+        'set-elevenlabs-model-custom',
+        ELEVENLABS_STT_MODELS,
+        this.elevenlabsSttModel,
+      );
 
       const showTimeCb = this.root.querySelector<HTMLInputElement>('#set-show-stt-time');
       if (showTimeCb) showTimeCb.checked = this.showSttTime;
+
+      const clovaInvokeUrlInput = this.root.querySelector<HTMLInputElement>('#set-clova-invoke-url');
+      if (clovaInvokeUrlInput && !this.clovaInvokeUrlDirty) {
+        clovaInvokeUrlInput.value = this.clovaSpeechInvokeUrl;
+      }
+      const clovaBoostingsInput = this.root.querySelector<HTMLInputElement>('#set-clova-boostings');
+      if (clovaBoostingsInput && !this.clovaBoostingsDirty) {
+        clovaBoostingsInput.value = this.clovaBoostings;
+      }
     }
 
     this.syncSttProviderVisibility();
@@ -1186,8 +1535,18 @@ export class PhoneControlUi {
           ? 'openai'
           : st.whisperAdapter === 'groq'
             ? 'groq'
-            : 'local');
-    if (provider === 'gemini' || provider === 'openai' || provider === 'groq') {
+            : st.whisperAdapter === 'elevenlabs'
+              ? 'elevenlabs'
+              : st.whisperAdapter === 'clova'
+                ? 'clova'
+                : 'local');
+    if (
+      provider === 'gemini' ||
+      provider === 'openai' ||
+      provider === 'groq' ||
+      provider === 'elevenlabs' ||
+      provider === 'clova'
+    ) {
       const label = formatSttProviderLabel(provider);
       const missingKey = st.sttAvailable === false || st.whisper === 'unavailable';
       if (st.sttModel) {
@@ -1380,6 +1739,9 @@ export class PhoneControlUi {
       void this.submitMirrorKeyboardText();
     });
     this.el<HTMLButtonElement>('btn-new-chat').addEventListener('click', () => {
+      if (this.hud?.hasPendingConfirmation()) {
+        this.hud.clearPendingConfirmation('cleared');
+      }
       void this.api
         .newChat(this.activeSessionId ?? undefined)
         .then(() => {
@@ -1453,6 +1815,9 @@ export class PhoneControlUi {
 
     this.el<HTMLFormElement>('prompt-form').addEventListener('submit', (e) => {
       e.preventDefault();
+      if (this.hud?.hasPendingConfirmation()) {
+        this.hud.clearPendingConfirmation('cleared');
+      }
       const input = this.el<HTMLTextAreaElement>('prompt-input');
       const text = input.value.trim();
       if (!text) return;
@@ -1503,10 +1868,12 @@ export class PhoneControlUi {
         .catch((err) => {
           this.stopWebViewProgressPoller();
           this.replyMutationSeq += 1;
-          const msg = err instanceof Error ? err.message : String(err);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const msg =
+            err instanceof BridgeApiError ? resolveBridgeErrorMessage(err.code, err.message) : rawMsg;
           this.replyState = failTypedPrompt(this.replyState, reqSeq, msg);
           this.renderReplyCard();
-          void this.hud?.mirrorBridgeStatus('error', msg).catch(() => {});
+          void this.hud?.mirrorBridgeStatus('error', msg, null, null, err instanceof BridgeApiError ? err.code : null).catch(() => {});
         });
     });
 
@@ -1531,6 +1898,34 @@ export class PhoneControlUi {
     this.el<HTMLInputElement>('set-keepalive-reload').addEventListener('change', (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       this.el<HTMLElement>('set-keepalive-reload-hours-wrap').hidden = !checked;
+    });
+
+    this.el<HTMLButtonElement>('btn-confirm-send-yes').addEventListener('click', () => {
+      if (!this.pendingConfirmationTranscript || this.pendingConfirmationBusy) return;
+      this.pendingConfirmationBusy = true;
+      this.renderReplyCard();
+      void this.hud?.confirmPendingPrompt();
+    });
+
+    this.el<HTMLButtonElement>('btn-confirm-send-no').addEventListener('click', () => {
+      if (!this.pendingConfirmationTranscript || this.pendingConfirmationBusy) return;
+      this.pendingConfirmationBusy = true;
+      this.renderReplyCard();
+      void this.hud?.discardPendingPrompt();
+    });
+
+    this.el<HTMLInputElement>('set-confirm-before-send').addEventListener('change', (e) => {
+      this.cfg.confirmBeforeSend = (e.target as HTMLInputElement).checked;
+      void this.storage.saveConfig(this.cfg);
+    });
+
+    this.el<HTMLInputElement>('set-quiet-voice-boost').addEventListener('change', (e) => {
+      void this.quietVoiceSync.setFromWebView((e.target as HTMLInputElement).checked);
+    });
+
+    this.el<HTMLSelectElement>('set-quiet-voice-stt').addEventListener('change', (e) => {
+      this.cfg.quietVoiceStt = normalizeQuietVoiceStt((e.target as HTMLSelectElement).value);
+      void this.storage.saveConfig(this.cfg);
     });
 
     this.el<HTMLSelectElement>('set-mode').addEventListener('change', (e) => {
@@ -1630,6 +2025,16 @@ export class PhoneControlUi {
       this.syncSttSummaryBadge();
     });
 
+    this.el<HTMLSelectElement>('set-elevenlabs-model').addEventListener('change', (e) => {
+      const isCustom = (e.target as HTMLSelectElement).value === '__custom__';
+      this.el<HTMLElement>('set-elevenlabs-model-custom-wrap').hidden = !isCustom;
+      this.syncSttSummaryBadge();
+    });
+
+    this.el<HTMLInputElement>('set-elevenlabs-model-custom').addEventListener('input', () => {
+      this.syncSttSummaryBadge();
+    });
+
     this.el<HTMLButtonElement>('btn-clear-gemini-key').addEventListener('click', () => {
       if (!this.connected) {
         this.setStatusMessage(t('status.connectBridgeFirst'));
@@ -1690,6 +2095,94 @@ export class PhoneControlUi {
         });
     });
 
+    this.el<HTMLButtonElement>('btn-clear-elevenlabs-key').addEventListener('click', () => {
+      if (!this.connected) {
+        this.setStatusMessage(t('status.connectBridgeFirst'));
+        return;
+      }
+      void this.api
+        .saveSettings({ clearElevenlabsApiKey: true })
+        .then((res) => {
+          this.el<HTMLInputElement>('set-elevenlabs-key').value = '';
+          this.applySttSettings(res.settings);
+          this.setStatusMessage(t('status.elevenlabsKeyCleared'));
+          void this.refreshStatus();
+        })
+        .catch((err) => {
+          this.setStatusMessage(
+            t('status.clearKeyFailed', { message: err instanceof Error ? err.message : String(err) }),
+          );
+        });
+    });
+
+    this.el<HTMLInputElement>('set-clova-invoke-url').addEventListener('input', () => {
+      this.clovaInvokeUrlDirty = true;
+    });
+
+    this.el<HTMLInputElement>('set-clova-boostings').addEventListener('input', () => {
+      this.clovaBoostingsDirty = true;
+    });
+
+    this.el<HTMLButtonElement>('btn-clear-clova-speech-secret-key').addEventListener('click', () => {
+      if (!this.connected) {
+        this.setStatusMessage(t('status.connectBridgeFirst'));
+        return;
+      }
+      void this.api
+        .saveSettings({ clearClovaSpeechSecretKey: true })
+        .then((res) => {
+          this.el<HTMLInputElement>('set-clova-speech-secret-key').value = '';
+          this.applySttSettings(res.settings);
+          this.setStatusMessage(t('status.clovaSpeechSecretKeyCleared'));
+          void this.refreshStatus();
+        })
+        .catch((err) => {
+          this.setStatusMessage(
+            t('status.clearKeyFailed', { message: err instanceof Error ? err.message : String(err) }),
+          );
+        });
+    });
+
+    this.el<HTMLButtonElement>('btn-clear-clova-client-id').addEventListener('click', () => {
+      if (!this.connected) {
+        this.setStatusMessage(t('status.connectBridgeFirst'));
+        return;
+      }
+      void this.api
+        .saveSettings({ clearClovaCsrClientId: true })
+        .then((res) => {
+          this.el<HTMLInputElement>('set-clova-client-id').value = '';
+          this.applySttSettings(res.settings);
+          this.setStatusMessage(t('status.clovaClientIdCleared'));
+          void this.refreshStatus();
+        })
+        .catch((err) => {
+          this.setStatusMessage(
+            t('status.clearKeyFailed', { message: err instanceof Error ? err.message : String(err) }),
+          );
+        });
+    });
+
+    this.el<HTMLButtonElement>('btn-clear-clova-client-secret').addEventListener('click', () => {
+      if (!this.connected) {
+        this.setStatusMessage(t('status.connectBridgeFirst'));
+        return;
+      }
+      void this.api
+        .saveSettings({ clearClovaCsrClientSecret: true })
+        .then((res) => {
+          this.el<HTMLInputElement>('set-clova-client-secret').value = '';
+          this.applySttSettings(res.settings);
+          this.setStatusMessage(t('status.clovaClientSecretCleared'));
+          void this.refreshStatus();
+        })
+        .catch((err) => {
+          this.setStatusMessage(
+            t('status.clearKeyFailed', { message: err instanceof Error ? err.message : String(err) }),
+          );
+        });
+    });
+
     this.el<HTMLButtonElement>('btn-save-settings').addEventListener('click', () => {
       const nextMode = normalizePromptMode(this.el<HTMLSelectElement>('set-mode').value);
       this.cfg.promptMode = nextMode;
@@ -1702,6 +2195,13 @@ export class PhoneControlUi {
       this.cfg.historyLimit = historyLimit;
       const historyScope = normalizeHistoryScope(this.el<HTMLSelectElement>('set-history-scope').value);
       this.cfg.historyScope = historyScope;
+      const prevQuietVoiceBoost = this.cfg.quietVoiceBoost;
+      this.cfg.quietVoiceBoost = this.el<HTMLInputElement>('set-quiet-voice-boost').checked;
+      this.cfg.confirmBeforeSend = this.el<HTMLInputElement>('set-confirm-before-send').checked;
+      if (prevQuietVoiceBoost !== this.cfg.quietVoiceBoost) {
+        void this.hud?.refreshForQuietVoiceBoost().catch(() => {});
+      }
+      this.cfg.quietVoiceStt = normalizeQuietVoiceStt(this.el<HTMLSelectElement>('set-quiet-voice-stt').value);
       void this.hud?.refreshForHistoryScope().catch(() => {});
       const conciseSuffix = resolveConciseSuffixForSave(
         this.conciseSuffixState,
@@ -1730,13 +2230,36 @@ export class PhoneControlUi {
         'set-groq-model-custom',
         DEFAULT_GROQ_STT_MODEL,
       );
+      const elevenlabsSttModel = this.getSelectedModelFromUi(
+        'set-elevenlabs-model',
+        'set-elevenlabs-model-custom',
+        DEFAULT_ELEVENLABS_STT_MODEL,
+      );
       const showSttTime = this.el<HTMLInputElement>('set-show-stt-time').checked;
       const geminiKeyInput = this.el<HTMLInputElement>('set-gemini-key');
       const openaiKeyInput = this.el<HTMLInputElement>('set-openai-key');
       const groqKeyInput = this.el<HTMLInputElement>('set-groq-key');
+      const elevenlabsKeyInput = this.el<HTMLInputElement>('set-elevenlabs-key');
+      const clovaSpeechSecretKeyInput = this.el<HTMLInputElement>('set-clova-speech-secret-key');
+      const clovaInvokeUrlInput = this.el<HTMLInputElement>('set-clova-invoke-url');
+      const clovaBoostingsInput = this.el<HTMLInputElement>('set-clova-boostings');
+      const clovaClientIdInput = this.el<HTMLInputElement>('set-clova-client-id');
+      const clovaClientSecretInput = this.el<HTMLInputElement>('set-clova-client-secret');
       const newGeminiKey = geminiKeyInput.value.trim();
       const newOpenaiKey = openaiKeyInput.value.trim();
       const newGroqKey = groqKeyInput.value.trim();
+      const newElevenlabsKey = elevenlabsKeyInput.value.trim();
+      const clovaPatch = buildClovaSettingsPatch({
+        speechSecretKeyInput: clovaSpeechSecretKeyInput.value,
+        invokeUrlInput: clovaInvokeUrlInput.value,
+        invokeUrlLoaded: this.clovaSpeechInvokeUrl,
+        invokeUrlDirty: this.clovaInvokeUrlDirty,
+        boostingsInput: clovaBoostingsInput.value,
+        boostingsLoaded: this.clovaBoostings,
+        boostingsDirty: this.clovaBoostingsDirty,
+        csrClientIdInput: clovaClientIdInput.value,
+        csrClientSecretInput: clovaClientSecretInput.value,
+      });
 
       this.showSttTime = showSttTime;
       this.keepSiteConnected = keepSiteConnected;
@@ -1744,6 +2267,7 @@ export class PhoneControlUi {
       this.geminiSttModel = geminiSttModel;
       this.openaiSttModel = openaiSttModel;
       this.groqSttModel = groqSttModel;
+      this.elevenlabsSttModel = elevenlabsSttModel;
       this.applyKeepAliveControls(ka);
       this.applyHistoryLimitControl(historyLimit);
       this.syncSttTimeChip();
@@ -1765,11 +2289,14 @@ export class PhoneControlUi {
           geminiSttModel,
           openaiSttModel,
           groqSttModel,
+          elevenlabsSttModel,
           showSttTime,
         };
         if (newGeminiKey) patch.geminiApiKey = newGeminiKey;
         if (newOpenaiKey) patch.openaiApiKey = newOpenaiKey;
         if (newGroqKey) patch.groqApiKey = newGroqKey;
+        if (newElevenlabsKey) patch.elevenlabsApiKey = newElevenlabsKey;
+        Object.assign(patch, clovaPatch);
 
         void this.api
           .saveSettings(patch)
@@ -1777,6 +2304,12 @@ export class PhoneControlUi {
             geminiKeyInput.value = '';
             openaiKeyInput.value = '';
             groqKeyInput.value = '';
+            elevenlabsKeyInput.value = '';
+            clovaSpeechSecretKeyInput.value = '';
+            clovaClientIdInput.value = '';
+            clovaClientSecretInput.value = '';
+            this.clovaInvokeUrlDirty = false;
+            this.clovaBoostingsDirty = false;
             let shouldSaveCfg = false;
             if (typeof res.settings.historyLimit === 'number') {
               const nextLimit = normalizeHistoryLimit(res.settings.historyLimit, this.cfg.historyLimit);
@@ -1837,6 +2370,23 @@ export class PhoneControlUi {
     this.el<HTMLButtonElement>('btn-clear-history').addEventListener('click', () => this.openClearHistoryConfirm());
     this.el<HTMLButtonElement>('btn-clear-history-no').addEventListener('click', () => this.closeClearHistoryConfirm());
     this.el<HTMLButtonElement>('btn-clear-history-yes').addEventListener('click', () => void this.executeClearHistory());
+    this.el<HTMLButtonElement>('btn-delete-history-no').addEventListener('click', () => this.closeDeleteHistoryDialog());
+    this.el<HTMLButtonElement>('btn-delete-history-yes').addEventListener('click', () => {
+      if (this.pendingDeleteHistoryId) {
+        void this.executeDeleteHistoryItem(this.pendingDeleteHistoryId);
+      }
+    });
+    const deleteDialog = this.el<HTMLElement>('history-delete-dialog');
+    deleteDialog.addEventListener('click', (e) => {
+      if (e.target === deleteDialog) {
+        this.closeDeleteHistoryDialog();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.pendingDeleteHistoryId !== null) {
+        this.closeDeleteHistoryDialog();
+      }
+    });
     this.el<HTMLButtonElement>('btn-auth-refresh').addEventListener('click', () => void this.refreshAuth(true));
     this.el<HTMLButtonElement>('btn-auth-done').addEventListener('click', () => void this.refreshAuth());
 
@@ -2036,11 +2586,13 @@ export class PhoneControlUi {
             this.syncControls();
             this.activeMirrorSync().sync(true);
           }
-          this.setStatusMessage(ev.message);
+          this.setStatusMessage(
+            ev.phase === 'error' ? resolveBridgeErrorMessage(ev.code, ev.message) : ev.message,
+          );
         if (typeof ev.sttDurationMs === 'number' && Number.isFinite(ev.sttDurationMs) && ev.sttDurationMs >= 0) {
           this.recordSttTiming(ev.sttDurationMs, ev.sttProvider ?? this.sttProvider);
         }
-        void this.hud?.mirrorBridgeStatus(ev.phase, ev.message, ev.sttDurationMs, ev.transcript).catch(() => {});
+        void this.hud?.mirrorBridgeStatus(ev.phase, ev.message, ev.sttDurationMs, ev.transcript, ev.code).catch(() => {});
         if (!this.hud) {
           if (ev.phase === 'sending' || ev.phase === 'waiting' || ev.phase === 'streaming') {
             this.startWebViewProgressPollerIfNeeded();
@@ -2434,10 +2986,16 @@ export class PhoneControlUi {
   }
 
   private openSiteSession(url: string, opts: { throwOnError?: boolean } = {}): Promise<boolean> {
+    if (this.hud?.hasPendingConfirmation()) {
+      this.hud.clearPendingConfirmation('cleared');
+    }
     return this.siteSwitch.open(url, opts);
   }
 
   private switchToSession(sessionId: string, opts: { throwOnError?: boolean } = {}): Promise<boolean> {
+    if (this.hud?.hasPendingConfirmation()) {
+      this.hud.clearPendingConfirmation('cleared');
+    }
     return this.siteSwitch.activate(sessionId, opts);
   }
 
@@ -3300,7 +3858,7 @@ export class PhoneControlUi {
               : state.status === 'error'
                 ? 'badge badge-off'
                 : 'badge badge-idle';
-      this.setTextIfChanged(badge, state.statusLabel);
+      this.setTextIfChanged(badge, this.pendingConfirmationTranscript !== null ? t('confirm.statusBadge') : state.statusLabel);
       if (badge.className !== badgeClass) badge.className = badgeClass;
     }
 
@@ -3317,14 +3875,32 @@ export class PhoneControlUi {
 
     const promptEl = this.root.querySelector<HTMLElement>('#reply-prompt');
     if (promptEl) {
-      const hasPrompt = state.prompt.trim().length > 0;
+      const displayPrompt =
+        this.pendingConfirmationTranscript !== null ? this.pendingConfirmationTranscript : state.prompt;
+      const hasPrompt = displayPrompt.trim().length > 0;
       const promptText = hasPrompt
-        ? state.prompt
+        ? displayPrompt
         : state.status === 'sending' || state.status === 'progress'
           ? t('reply.promptInProgress')
           : t('reply.noPromptYet');
       this.setTextIfChanged(promptEl, promptText);
       promptEl.classList.toggle('muted', !hasPrompt);
+    }
+
+    const confirmBar = this.root.querySelector<HTMLElement>('#confirm-prompt-bar');
+    const confirmActive = this.pendingConfirmationTranscript !== null;
+    if (confirmBar && confirmBar.hidden === confirmActive) {
+      confirmBar.hidden = !confirmActive;
+    }
+    const confirmYesBtn = this.root.querySelector<HTMLButtonElement>('#btn-confirm-send-yes');
+    if (confirmYesBtn) {
+      const disabled = !confirmActive || this.pendingConfirmationBusy;
+      if (confirmYesBtn.disabled !== disabled) confirmYesBtn.disabled = disabled;
+    }
+    const confirmNoBtn = this.root.querySelector<HTMLButtonElement>('#btn-confirm-send-no');
+    if (confirmNoBtn) {
+      const disabled = !confirmActive || this.pendingConfirmationBusy;
+      if (confirmNoBtn.disabled !== disabled) confirmNoBtn.disabled = disabled;
     }
 
     const copyBtn = this.root.querySelector<HTMLButtonElement>('#btn-copy-reply');
@@ -3349,14 +3925,22 @@ export class PhoneControlUi {
       if (prevText !== nextBodyText) {
         const prevScrollTop = replyBox.scrollTop;
         const grewInPlace = prevText.length > 0 && nextBodyText.startsWith(prevText);
+        const continuingStreamAnswer =
+          this.lastRenderedReplyHadAnswer &&
+          hasAnswer &&
+          this.lastRenderedReplyStatus === 'progress' &&
+          (state.status === 'progress' || state.status === 'done') &&
+          state.origin !== 'history';
         replyBox.textContent = nextBodyText;
-        if (grewInPlace) {
+        if (grewInPlace || continuingStreamAnswer) {
           replyBox.scrollTop = prevScrollTop;
         } else if (hasAnswer) {
           replyBox.scrollTop = 0;
         }
       }
       replyBox.classList.toggle('reply-box-placeholder', !hasAnswer);
+      this.lastRenderedReplyStatus = state.status;
+      this.lastRenderedReplyHadAnswer = hasAnswer;
     }
 
     const hudDisplay = getHudPageDisplay(state.pages, state.pageIndex);
@@ -3537,8 +4121,31 @@ export class PhoneControlUi {
     if (bar) bar.hidden = true;
   }
 
+  private openDeleteHistoryDialog(item: HistoryItem): void {
+    this.pendingDeleteHistoryId = item.id;
+    const dialog = this.root.querySelector<HTMLElement>('#history-delete-dialog');
+    const preview = this.root.querySelector<HTMLElement>('#history-delete-dialog-preview');
+    if (preview) {
+      const promptText = (item.prompt ?? '').replace(/\s+/g, ' ').trim() || t('history.emptyQuestion');
+      preview.textContent = promptText;
+    }
+    if (dialog) {
+      dialog.hidden = false;
+    }
+    this.root.querySelector<HTMLButtonElement>('#btn-delete-history-no')?.focus({ preventScroll: true });
+  }
+
+  private closeDeleteHistoryDialog(): void {
+    this.pendingDeleteHistoryId = null;
+    const dialog = this.root.querySelector<HTMLElement>('#history-delete-dialog');
+    if (dialog) {
+      dialog.hidden = true;
+    }
+  }
+
   private async executeClearHistory(): Promise<void> {
     this.closeClearHistoryConfirm();
+    this.closeDeleteHistoryDialog();
     try {
       const opts = resolveHistoryRequestOpts(
         this.cfg.historyScope,
@@ -3546,10 +4153,10 @@ export class PhoneControlUi {
         this.activeSessionId,
       );
       await this.api.clearHistory(opts);
-      this.pendingDeleteHistoryId = null;
       this.expandedHistoryIds.clear();
       this.showHistoryNotice(t('history.cleared'));
       await this.refreshHistory('manual');
+      void this.hud?.syncHistoryFromExternal(this.history).catch(() => {});
     } catch (err) {
       this.showHistoryNotice(
         t('history.deleteFailed', { message: err instanceof Error ? err.message : String(err) }),
@@ -3557,14 +4164,29 @@ export class PhoneControlUi {
     }
   }
 
+  private async executeSetHistoryItemHidden(id: string, hidden: boolean): Promise<void> {
+    try {
+      await this.api.setHistoryItemHidden(id, hidden);
+      this.showHistoryNotice(t(hidden ? 'hud.history.hiddenNotice' : 'history.restored'));
+      await this.refreshHistory('manual');
+      void this.hud?.syncHistoryFromExternal(this.history).catch(() => {});
+    } catch (err) {
+      this.showHistoryNotice(
+        t('history.restoreFailed', { message: err instanceof Error ? err.message : String(err) }),
+      );
+    }
+  }
+
   private async executeDeleteHistoryItem(id: string): Promise<void> {
     try {
       await this.api.deleteHistoryItem(id);
-      this.pendingDeleteHistoryId = null;
+      this.closeDeleteHistoryDialog();
       this.expandedHistoryIds.delete(id);
       this.showHistoryNotice(t('history.deleted'));
       await this.refreshHistory('manual');
+      void this.hud?.syncHistoryFromExternal(this.history).catch(() => {});
     } catch (err) {
+      this.closeDeleteHistoryDialog();
       this.showHistoryNotice(
         t('history.deleteFailed', { message: err instanceof Error ? err.message : String(err) }),
       );
@@ -3605,7 +4227,7 @@ export class PhoneControlUi {
   private renderHistoryList(): void {
     const box = this.el<HTMLElement>('history-list');
     this.renderHistorySiteLabel();
-    const visible = getVisibleHistoryItems(this.history, this.cfg.historyLimit);
+    const visible = getWebViewHistoryItems(this.history, this.cfg.historyLimit);
     const clearBtn = this.root.querySelector<HTMLButtonElement>('#btn-clear-history');
     if (clearBtn) clearBtn.disabled = !this.connected || visible.length === 0;
     this.expandedHistoryIds = pruneExpandedHistoryIds(
@@ -3613,7 +4235,7 @@ export class PhoneControlUi {
       visible.map((it) => it.id),
     );
     if (this.pendingDeleteHistoryId && !visible.some((it) => it.id === this.pendingDeleteHistoryId)) {
-      this.pendingDeleteHistoryId = null;
+      this.closeDeleteHistoryDialog();
     }
     if (visible.length === 0) {
       if (this.renderedHistorySig !== '__empty__') {
@@ -3629,10 +4251,10 @@ export class PhoneControlUi {
 
     const scopeKey = this.cfg.historyScope;
     const siteKey = scopeKey === 'site' ? this.bridgeUrlLabel : '';
-    const sig = `${this.cfg.historyLimit}|${scopeKey}|${siteKey}|${this.pendingDeleteHistoryId ?? ''}\n${visible
+    const sig = `${this.cfg.historyLimit}|${scopeKey}|${siteKey}\n${visible
       .map(
         (it, idx) =>
-          `${idx + 1}|${it.id}|${it.ts}|${resolveHistoryBookmarkName(it, this.bookmarks)}|${it.siteLabel ?? ''}|${it.prompt.length}|${it.answer.length}`,
+          `${idx + 1}|${it.id}|${it.ts}|${it.hidden ? 1 : 0}|${resolveHistoryBookmarkName(it, this.bookmarks)}|${it.siteLabel ?? ''}|${it.prompt.length}|${it.answer.length}`,
       )
       .join('\n')}`;
     if (sig === this.renderedHistorySig && box.childElementCount === visible.length) {
@@ -3646,10 +4268,10 @@ export class PhoneControlUi {
       const it = visible[i]!;
       const rowParts = formatWebViewHistoryRow(it, i + 1, this.bookmarks, t('history.emptyQuestion'));
       const isExpanded = this.expandedHistoryIds.has(it.id);
-      const isConfirmingDelete = this.pendingDeleteHistoryId === it.id;
       const folder = document.createElement('div');
-      folder.className = `history-folder${isExpanded ? ' history-folder-open' : ''}`;
+      folder.className = `history-folder${isExpanded ? ' history-folder-open' : ''}${rowParts.hidden ? ' history-folder-hidden' : ''}`;
       folder.dataset.historyId = it.id;
+      folder.dataset.historyHidden = rowParts.hidden ? '1' : '0';
 
       const headerRow = document.createElement('div');
       headerRow.className = 'history-row-header';
@@ -3672,6 +4294,13 @@ export class PhoneControlUi {
       numSpan.className = 'history-item-num';
       numSpan.textContent = `${rowParts.indexLabel} `;
       promptRow.appendChild(numSpan);
+
+      if (rowParts.hidden) {
+        const hiddenBadge = document.createElement('span');
+        hiddenBadge.className = 'history-hidden-badge';
+        hiddenBadge.textContent = rowParts.hiddenBadge;
+        promptRow.appendChild(hiddenBadge);
+      }
 
       if (rowParts.siteName) {
         const siteSpan = document.createElement('span');
@@ -3711,35 +4340,30 @@ export class PhoneControlUi {
         });
       });
 
+      actions.appendChild(copyBtn);
+
+      if (rowParts.hidden) {
+        const restoreBtn = document.createElement('button');
+        restoreBtn.type = 'button';
+        restoreBtn.className = 'btn-small history-action-btn history-restore-btn';
+        restoreBtn.textContent = t('history.restore');
+        restoreBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void this.executeSetHistoryItemHidden(it.id, false);
+        });
+        actions.appendChild(restoreBtn);
+      }
+
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = `btn-small history-action-btn ${isConfirmingDelete ? 'btn-danger' : 'btn-danger-subtle'}`;
-      delBtn.textContent = isConfirmingDelete ? t('history.confirmDelete') : t('history.delete');
+      delBtn.className = 'btn-small history-action-btn btn-danger-subtle';
+      delBtn.textContent = t('history.delete');
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (this.pendingDeleteHistoryId === it.id) {
-          void this.executeDeleteHistoryItem(it.id);
-        } else {
-          this.pendingDeleteHistoryId = it.id;
-          this.renderHistoryList();
-        }
+        this.openDeleteHistoryDialog(it);
       });
 
-      actions.appendChild(copyBtn);
       actions.appendChild(delBtn);
-
-      if (isConfirmingDelete) {
-        const cancelDelBtn = document.createElement('button');
-        cancelDelBtn.type = 'button';
-        cancelDelBtn.className = 'btn-small history-action-btn';
-        cancelDelBtn.textContent = t('action.cancel');
-        cancelDelBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.pendingDeleteHistoryId = null;
-          this.renderHistoryList();
-        });
-        actions.appendChild(cancelDelBtn);
-      }
 
       headerRow.appendChild(toggle);
       headerRow.appendChild(actions);
@@ -3801,14 +4425,15 @@ export class PhoneControlUi {
     try {
       const scope = this.cfg.historyScope;
       const reqOpts = resolveHistoryRequestOpts(scope, this.bridgeUrlLabel, this.activeSessionId);
-      const res = await this.api.getHistory(this.cfg.historyLimit, reqOpts);
+      const res = await this.api.getHistory(MAX_HISTORY_LIMIT, reqOpts);
       if (fetchSeq !== this.historyFetchSeq) {
         return this.history;
       }
       this.history = applyHistoryScopeFilter(res.items, scope, this.bridgeUrlLabel);
       this.renderHistoryList();
       if (mutationAtStart === this.replyMutationSeq || this.replyState.pendingSseDoneHistory) {
-        const nextState = applyHistoryResult(this.replyState, this.history, source);
+        const visibleForReply = this.history.filter((it) => it.hidden !== true);
+        const nextState = applyHistoryResult(this.replyState, visibleForReply, source);
         if (nextState !== this.replyState) {
           this.replyState = nextState;
           this.renderReplyCard();

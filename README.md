@@ -131,7 +131,7 @@ Example manual browser launch for attach-only `cdp` mode (replace `<profile-dir>
 - **Recent history scope:** Choose between **All sites** or **Current site only** when browsing recent Q&A history on the phone and G2 HUD.
 - **Multi-site tab sessions & Switch Site menu:** Keep up to 4 live browser tabs open with LRU eviction, switch between them from the G2 HUD or phone WebView, and preserve bookmark/site labels across SSO redirects.
 - **Mirror zoom & visual DOM picker:** Inspect the live PC browser screenshot with zoom/pan, tap to pick input or answer elements on any website, and save custom selectors into `profiles/custom/`.
-- **Flexible STT engines:** Use local Whisper CLI (`whisper-cli`, `main`, `faster-whisper`, `whisper`), a loopback Whisper HTTP server (`WHISPER_URL`), or optional cloud STT providers (Gemini, OpenAI, Groq) with optional STT timing display.
+- **Flexible STT engines:** Use local Whisper CLI (`whisper-cli`, `main`, `faster-whisper`, `whisper`), a loopback Whisper HTTP server (`WHISPER_URL`), or optional cloud STT providers (Gemini, OpenAI, Groq, ElevenLabs Scribe v3, Naver CLOVA Speech) with optional STT timing display.
 - **Internationalization (i18n):** Phone WebView localized in 8 languages (`en`, `ko`, `ja`, `zh`, `de`, `fr`, `es`, `pt`).
 - **Keep-alive options:** Optional periodic keep-alive interval and page reload settings to prevent idle session expiry.
 
@@ -147,7 +147,35 @@ When `STT_ADAPTER=auto` (default) and `WHISPER_CMD` is empty, the bridge auto-de
 
 If no engine is found, the bridge still starts: `/api/status` reports `whisper: unavailable`, text prompts keep working, and voice requests return HTTP 503 with setup instructions.
 
-You can also point the bridge at a loopback-only Whisper HTTP server by setting `WHISPER_URL` (host must be `127.0.0.1`, `localhost`, or `::1`), or configure optional cloud STT providers (**Gemini**, **OpenAI**, or **Groq**) in **STT Engine Settings** on the phone UI or via `.env`.
+You can also point the bridge at a loopback-only Whisper HTTP server by setting `WHISPER_URL` (host must be `127.0.0.1`, `localhost`, or `::1`), or configure optional cloud STT providers (**Gemini**, **OpenAI**, **Groq**, **ElevenLabs (Scribe v3)**, or **Naver CLOVA Speech**) in **STT Engine Settings** on the phone UI or via `.env`.
+
+### Optional Cloud STT Environment Variables
+
+Add API keys only to the repo-root `.env` file (or save them via **STT Engine Settings** in the phone UI, which stores them in gitignored `data/stt-secrets.json`):
+
+```env
+STT_PROVIDER=local
+GEMINI_STT_MODEL=gemini-transcribe-1
+GEMINI_API_KEY=
+OPENAI_STT_MODEL=gpt-transcribe
+OPENAI_API_KEY=
+ELEVENLABS_STT_MODEL=scribe_v3
+ELEVENLABS_API_KEY=
+CLOVA_SPEECH_SECRET_KEY=
+CLOVA_SPEECH_INVOKE_URL=
+CLOVA_SPEECH_BOOSTINGS=
+CLOVA_CSR_CLIENT_ID=
+CLOVA_CSR_CLIENT_SECRET=
+```
+
+For **ElevenLabs (Scribe v3)**, set `ELEVENLABS_API_KEY` in the repo-root `.env` (or in **STT Engine Settings** in the phone UI) and optionally override `ELEVENLABS_STT_MODEL` (default `scribe_v3`).
+
+For **Naver CLOVA Speech**, short-form recognition is the default mode of provider `clova`:
+- Set `CLOVA_SPEECH_SECRET_KEY` in the repo-root `.env` (or in **STT Engine Settings** in the phone UI).
+- Optionally set `CLOVA_SPEECH_INVOKE_URL` to your domain's Invoke URL from the CLOVA Speech domain builder (`Settings > Integration information`). It defaults to `https://clovaspeech-gw.ncloud.com` and must be an `https://` URL without username/password, query string, or fragment.
+- Optionally set `CLOVA_SPEECH_BOOSTINGS` (or enter comma-separated words in **STT Engine Settings**). Keywords are trimmed, words shorter than 3 characters are dropped, and remaining words are tab-joined up to 512 characters total (dropping whole trailing keywords). Boostings are sent only in CLOVA Speech mode and only when the mapped language is `Kor`.
+- Supported languages are Korean (`Kor`), English (`Eng`), Japanese (`Jpn`), and Simplified Chinese (`Chn`); `auto`, empty, or other values default to `Kor`. Supported audio formats: MP3, AAC, AC3, OGG, FLAC, WAV. Max duration: 60 seconds.
+- **Legacy CSR fallback:** If `CLOVA_SPEECH_SECRET_KEY` is not set, setting both `CLOVA_CSR_CLIENT_ID` and `CLOVA_CSR_CLIENT_SECRET` selects the legacy CSR API (`max 3 MB`, `max 60 seconds`, `> 400 ms`; ensure CSR is enabled in the NAVER Cloud console). Selection is configuration-only — failed CLOVA Speech requests do not retry against CSR.
 
 ### Option A: `whisper.cpp` (recommended for speed & low memory)
 
@@ -180,6 +208,21 @@ pip install openai-whisper
 ```
 
 On Windows/macOS/Linux, ensure the `whisper` executable is on `PATH`. Set `WHISPER_MODEL=base` (or `small`, etc.) and `WHISPER_LANG=auto` (or `ko`, `en`, `ja`, `de`).
+
+### Whisper Mode (Quiet Voice Boost)
+
+Toggle **Whisper mode** (`속삭임 모드`, setting key `quietVoiceBoost`, default OFF) in the phone WebView settings above **STT Engine Settings**. Changes apply immediately and persist locally in app storage without requiring a bridge restart.
+
+When enabled for a voice request, the bridge preprocesses 16-bit PCM WAV audio before passing it to any local or cloud STT provider:
+1. Removes DC offset per channel.
+2. Applies a first-order ~90 Hz high-pass filter using the WAV's actual sample rate to cut low-frequency rumble.
+3. Normalizes quiet speech toward RMS ~0.1 (capped at 20× / +26.02 dB; normal/loud audio is never attenuated below 1×).
+4. Applies a smooth soft limiter (linear below 0.75, `tanh` knee ceiling 0.95) to prevent int16 clipping.
+5. Leaves near-silent clips (post-DC RMS < 0.003), non-16-bit PCM WAVs, and disabled requests byte-identical.
+
+*Note:* Boosting quiet speech also amplifies background noise and may reduce recognition accuracy in noisy environments.
+
+Per-request control is sent on every `POST /api/voice-prompt` call via `?boost=1` or `?boost=0` (optional header `X-Evwt-Boost: 1|0`; query takes precedence). Explicit per-request values always override the bridge's `quietVoiceBoost` fallback setting in `data/settings.json`.
 
 ## DOM Hook Profiles (`profiles/*.json`)
 
@@ -265,6 +308,12 @@ npm run pack
 2. Run `npm run pack` to generate `even-voice-web-text.ehpk` in the repository root.
 3. Sideload / upload `even-voice-web-text.ehpk` through Even Hub **Private Testing** (do not commit `.ehpk` files; they are gitignored).
 4. Start the bridge on your PC, open **Voice Web Text** in the Even Realities App, scan the pairing QR code (or paste the URL + token manually), and tap the glasses to talk.
+
+## Disclaimer / Site compatibility
+
+- **Per-site JSON profiles:** Site-specific behavior—such as DOM selectors, iframe and shadow DOM handling, submit key, completion detection, and timeouts—is kept in per-site JSON profiles rather than hardcoded in the bridge. Built-in profiles live under `profiles/`, and user profiles live under `profiles/custom/` (which is gitignored).
+- **Adjust profiles first:** If the bridge does not work on a particular site, the fix is usually to tailor that site's JSON profile rather than changing the bridge code.
+- **No warranty on third-party sites:** Users are responsible for building and maintaining their own site profiles—ideally with help from their own coding agent. Third-party websites change their UI without notice, so this project provides no warranty that any third-party site will work.
 
 ## License
 

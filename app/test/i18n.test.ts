@@ -28,6 +28,7 @@ import {
   HUD_MENU_IDS,
   HUD_OS_MENU_ITEM_MAX_UTF8_BYTES,
   renderHudHistoryList,
+  resolveBridgeErrorMessage,
   stringDisplayWidth,
 } from '../src/shared.js';
 
@@ -48,13 +49,40 @@ describe('i18n catalogs integrity', () => {
   const enCatalog = CATALOGS.en;
   const enKeys = Object.keys(enCatalog).sort() as TranslationKey[];
 
-  it('keeps all 8 locales aligned with en.json (265 keys, no empty values, matching placeholders)', () => {
+  it('keeps all 8 locales aligned with en.json (305 keys, no empty values, matching placeholders)', () => {
     assert.equal(SUPPORTED_LOCALES.length, 8);
-    assert.equal(enKeys.length, 265);
+    assert.equal(enKeys.length, 305);
     assert.equal('settings.language.label' in enCatalog, false);
     assert.equal('settings.language.auto' in enCatalog, false);
     assert.equal('action.refreshPreview' in enCatalog, false);
     assert.equal('hud.menu.toggleConcise' in enCatalog, false);
+
+    const elevenlabsKeys: TranslationKey[] = [
+      'settings.stt.elevenlabsModelLabel',
+      'settings.stt.customElevenlabsModelLabel',
+      'settings.stt.elevenlabsApiKeyLabel',
+      'status.elevenlabsKeyCleared',
+    ];
+    for (const key of elevenlabsKeys) {
+      assert.equal(key in enCatalog, true, `Missing elevenlabs key in en.json: ${key}`);
+    }
+
+    const clovaKeys: TranslationKey[] = [
+      'settings.stt.clovaSpeechSecretKeyLabel',
+      'status.clovaSpeechSecretKeyCleared',
+      'settings.stt.clovaInvokeUrlLabel',
+      'settings.stt.clovaBoostingsLabel',
+      'settings.stt.clovaBoostingsPlaceholder',
+      'settings.stt.clovaBoostingsHint',
+      'settings.stt.clovaLegacyCsrSummary',
+      'settings.stt.clovaClientIdLabel',
+      'settings.stt.clovaClientSecretLabel',
+      'status.clovaClientIdCleared',
+      'status.clovaClientSecretCleared',
+    ];
+    for (const key of clovaKeys) {
+      assert.equal(key in enCatalog, true, `Missing clova key in en.json: ${key}`);
+    }
 
     const pickerKeys: TranslationKey[] = [
       'picker.pickAnswer',
@@ -90,11 +118,78 @@ describe('i18n catalogs integrity', () => {
       assert.equal(key in enCatalog, true, `Missing historyScope key in en.json: ${key}`);
     }
 
+    const quietVoiceKeys: TranslationKey[] = [
+      'settings.quietVoiceBoost.label',
+      'settings.quietVoiceBoost.hint',
+      'settings.quietVoiceBoost.warning',
+    ];
+    for (const key of quietVoiceKeys) {
+      assert.equal(key in enCatalog, true, `Missing quietVoiceBoost key in en.json: ${key}`);
+    }
+    assert.equal(CATALOGS.ko['settings.quietVoiceBoost.label'], '속삭임 모드');
+    assert.equal(CATALOGS.ko['settings.quietVoiceBoost.hint'], '작게 말해도 소리를 키워서 인식해요');
+    assert.equal(
+      CATALOGS.ko['settings.quietVoiceBoost.warning'],
+      '주의: 주변 잡음도 함께 커져서 인식률이 떨어질 수 있어요.',
+    );
+
+    const hudWhisperKeys: TranslationKey[] = [
+      'hud.menu.whisperOn',
+      'hud.menu.whisperOff',
+      'hud.header.whisper.on',
+      'hud.header.whisper.off',
+    ];
+    for (const key of hudWhisperKeys) {
+      assert.equal(key in enCatalog, true, `Missing hud whisper key in en.json: ${key}`);
+    }
+    assert.equal(CATALOGS.en['hud.menu.whisperOn'], 'Whisper: On');
+    assert.equal(CATALOGS.en['hud.menu.whisperOff'], 'Whisper: Off');
+    assert.equal(CATALOGS.en['hud.header.whisper.on'], 'Whisper: on');
+    assert.equal(CATALOGS.en['hud.header.whisper.off'], 'Whisper: off');
+    assert.equal(CATALOGS.ko['hud.menu.whisperOn'], '속삭임 모드: 켜짐');
+    assert.equal(CATALOGS.ko['hud.menu.whisperOff'], '속삭임 모드: 꺼짐');
+    assert.equal(CATALOGS.ko['hud.header.whisper.on'], '속삭임: 켜짐');
+    assert.equal(CATALOGS.ko['hud.header.whisper.off'], '속삭임: 꺼짐');
+
+    const confirmKeys: TranslationKey[] = [
+      'settings.confirmBeforeSend.label',
+      'hud.confirm.header',
+      'hud.confirm.yes',
+      'hud.confirm.no',
+      'confirm.webTitle',
+      'confirm.statusBadge',
+      'confirm.discarded',
+    ];
+    for (const key of confirmKeys) {
+      assert.equal(key in enCatalog, true, `Missing confirm key in en.json: ${key}`);
+    }
+    assert.equal(CATALOGS.ko['settings.confirmBeforeSend.label'], '질문 보내기 전 확인');
+    assert.equal(CATALOGS.ko['hud.confirm.yes'], '예');
+    assert.equal(CATALOGS.ko['hud.confirm.no'], '아니오');
+
+    const historyHideKeys: TranslationKey[] = [
+      'hud.history.hiddenNotice',
+      'hud.history.hideFailed',
+      'history.hiddenBadge',
+      'history.restore',
+      'history.restored',
+      'history.restoreFailed',
+      'history.deleteConfirmTitle',
+      'history.deleteConfirmPrompt',
+    ];
+    for (const key of historyHideKeys) {
+      assert.equal(key in enCatalog, true, `Missing history hide key in en.json: ${key}`);
+    }
+    assert.equal(CATALOGS.ko['hud.history.hiddenNotice'], '숨김 처리됨');
+    assert.equal(CATALOGS.ko['history.hiddenBadge'], '숨김');
+    assert.equal(CATALOGS.ko['history.restore'], '복원');
+
     const multilineHudKeys: TranslationKey[] = [
       'hud.error.micOpenFailed',
       'hud.error.generic',
       'hud.error.newChatFailed',
       'hud.error.historyFailed',
+      'hud.history.hideFailed',
       'hud.sites.switchFailed',
     ];
 
@@ -253,14 +348,18 @@ describe('G2 HUD localization and non-translatable preservation', () => {
       assert.ok(stringDisplayWidth(header) <= 48);
 
       const menu = getHudMenuItems();
-      assert.equal(menu.length, 3);
+      assert.equal(menu.length, 4);
       assert.deepEqual(
         menu.map((m) => m.itemID),
-        [HUD_MENU_IDS.NEW_CHAT, HUD_MENU_IDS.RECENT_HISTORY, HUD_MENU_IDS.SWITCH_SITE],
+        [HUD_MENU_IDS.NEW_CHAT, HUD_MENU_IDS.RECENT_HISTORY, HUD_MENU_IDS.SWITCH_SITE, HUD_MENU_IDS.TOGGLE_WHISPER],
       );
       assert.equal(menu[0]!.itemName, CATALOGS[locale]['hud.menu.newChat']);
       assert.equal(menu[1]!.itemName, CATALOGS[locale]['history.scopeTitleAll']);
       assert.equal(menu[2]!.itemName, CATALOGS[locale]['hud.menu.switchSite']);
+      assert.equal(menu[3]!.itemName, CATALOGS[locale]['hud.menu.whisperOff']);
+
+      const menuOn = getHudMenuItems(locale, { quietVoiceBoost: true });
+      assert.equal(menuOn[3]!.itemName, CATALOGS[locale]['hud.menu.whisperOn']);
 
       const pages = buildHudAnswerPages({ header, question, answer, sources: 3 });
       const normalizedPage0 = pages[0]!.replace(/\s+/g, ' ');
@@ -324,8 +423,15 @@ describe('G2 HUD column width budgets across all 8 locales', () => {
       ['hud.menu.newChat', {}, 16],
       ['hud.menu.recentHistory', {}, 16],
       ['hud.menu.switchSite', {}, 16],
+      ['hud.menu.whisperOn', {}, 24],
+      ['hud.menu.whisperOff', {}, 24],
+      ['hud.header.whisper.on', {}, 14],
+      ['hud.header.whisper.off', {}, 14],
+      ['hud.confirm.header', {}, 42],
+      ['hud.confirm.yes', {}, 16],
+      ['hud.confirm.no', {}, 16],
       ['hud.menu.header', {}, 42],
-      ['hud.menu.footer', { index: 3, total: 3 }, 42],
+      ['hud.menu.footer', { index: 4, total: 4 }, 42],
       ['hud.sites.header', { index: 10, total: 10 }, 42],
       ['hud.sites.footer', { start: 1, end: 6, total: 10 }, 42],
       ['hud.sites.empty', {}, 42],
@@ -335,6 +441,7 @@ describe('G2 HUD column width budgets across all 8 locales', () => {
       ['hud.history.detailHeader', { index: 50, total: 50 }, 42],
       ['hud.history.empty', {}, 42],
       ['hud.history.emptyQuestion', {}, 28],
+      ['hud.history.hiddenNotice', {}, 42],
       ['hud.qa.questionLine', { text: '' }, 6],
       ['hud.qa.answerLine', { text: '' }, 6],
       ['hud.reply.noText', {}, 42],
@@ -348,25 +455,32 @@ describe('G2 HUD column width budgets across all 8 locales', () => {
       ['hud.error.generic', 42],
       ['hud.error.newChatFailed', 42],
       ['hud.error.historyFailed', 42],
+      ['hud.history.hideFailed', 42],
       ['hud.sites.switchFailed', 42],
     ];
 
     for (const locale of SUPPORTED_LOCALES as readonly Locale[]) {
-      for (const item of getHudMenuItems(locale)) {
-        const bytes = Buffer.byteLength(item.itemName, 'utf8');
-        assert.ok(bytes <= HUD_OS_MENU_ITEM_MAX_UTF8_BYTES, `${locale} menu item "${item.itemName}" exceeded 32 UTF-8 bytes (${bytes})`);
-      }
-      for (const siteLabel of ['Claude', 'Perplexity', 'VeryLongSiteNameWithUnicode가나다']) {
-        for (const item of getHudOsMenuItems(locale, {
-          historyScope: 'site',
-          siteLabel,
-          siteUrl: 'https://example.com',
-        })) {
+      for (const quietVoiceBoost of [false, true]) {
+        for (const item of getHudMenuItems(locale, { quietVoiceBoost })) {
           const bytes = Buffer.byteLength(item.itemName, 'utf8');
           assert.ok(
             bytes <= HUD_OS_MENU_ITEM_MAX_UTF8_BYTES,
-            `${locale} OS menu item (${siteLabel}) "${item.itemName}" exceeded 32 UTF-8 bytes (${bytes})`,
+            `${locale} menu item (whisper=${quietVoiceBoost}) "${item.itemName}" exceeded 32 UTF-8 bytes (${bytes})`,
           );
+        }
+        for (const siteLabel of ['Claude', 'Perplexity', 'VeryLongSiteNameWithUnicode가나다']) {
+          for (const item of getHudOsMenuItems(locale, {
+            historyScope: 'site',
+            siteLabel,
+            siteUrl: 'https://example.com',
+            quietVoiceBoost,
+          })) {
+            const bytes = Buffer.byteLength(item.itemName, 'utf8');
+            assert.ok(
+              bytes <= HUD_OS_MENU_ITEM_MAX_UTF8_BYTES,
+              `${locale} OS menu item (${siteLabel}, whisper=${quietVoiceBoost}) "${item.itemName}" exceeded 32 UTF-8 bytes (${bytes})`,
+            );
+          }
         }
       }
       for (const [key, vars, maxCols] of budgetChecks) {
@@ -408,6 +522,35 @@ describe('G2 HUD column width budgets across all 8 locales', () => {
                 header.startsWith(`${site} | `),
                 `${locale} truncated site "${site}" in header: "${header}"`,
               );
+              for (const quietVoiceBoost of [false, true]) {
+                const whisperHeader = formatHudHeader({
+                  site,
+                  connected,
+                  mode,
+                  state,
+                  quietVoiceBoost,
+                  maxCols: 48,
+                  locale,
+                });
+                const expectedLabel = t(
+                  quietVoiceBoost ? 'hud.header.whisper.on' : 'hud.header.whisper.off',
+                  undefined,
+                  locale,
+                );
+                assert.ok(!whisperHeader.includes('\n'));
+                assert.ok(
+                  stringDisplayWidth(whisperHeader) <= 48,
+                  `${locale} whisperHeader > 48 cols (${stringDisplayWidth(whisperHeader)}): "${whisperHeader}"`,
+                );
+                assert.ok(
+                  whisperHeader.startsWith(`${site} | `),
+                  `${locale} truncated site "${site}" in whisperHeader: "${whisperHeader}"`,
+                );
+                assert.ok(
+                  whisperHeader.endsWith(` | ${expectedLabel}`),
+                  `${locale} whisperHeader missing "${expectedLabel}": "${whisperHeader}"`,
+                );
+              }
             }
           }
           const readyTimed = formatHudHeader({
@@ -449,8 +592,95 @@ describe('G2 HUD column width budgets across all 8 locales', () => {
         }
       }
 
+      const whisperSites = [
+        '',
+        'ChatGPT',
+        'Gemini',
+        'Work Portal',
+        'Very Long Enterprise Assistant Workspace Name',
+        '엔터프라이즈사내어시스턴트워크스페이스',
+      ];
+      const whisperTimings: Array<{ showSttTime: boolean; lastSttDurationMs: number | null }> = [
+        { showSttTime: false, lastSttDurationMs: null },
+        { showSttTime: true, lastSttDurationMs: 800 },
+        { showSttTime: true, lastSttDurationMs: 12300 },
+      ];
+      for (const site of whisperSites) {
+        for (const mode of ['concise', 'detailed'] as const) {
+          for (const state of ['idle', 'recording', 'transcribing', 'thinking'] as const) {
+            for (const connected of [true, false]) {
+              for (const quietVoiceBoost of [false, true]) {
+                for (const timing of whisperTimings) {
+                  const header = formatHudHeader({
+                    site,
+                    connected,
+                    mode,
+                    state,
+                    showSttTime: timing.showSttTime,
+                    lastSttDurationMs: timing.lastSttDurationMs,
+                    quietVoiceBoost,
+                    maxCols: 48,
+                    locale,
+                  });
+                  const expectedWhisperLabel = t(
+                    quietVoiceBoost ? 'hud.header.whisper.on' : 'hud.header.whisper.off',
+                    undefined,
+                    locale,
+                  );
+                  assert.ok(!header.includes('\n'), `${locale} header has newline: "${header}"`);
+                  assert.ok(
+                    stringDisplayWidth(header) <= 48,
+                    `${locale} whisper header > 48 cols (${stringDisplayWidth(header)}): "${header}"`,
+                  );
+                  assert.ok(
+                    header.includes(expectedWhisperLabel) && header.endsWith(` | ${expectedWhisperLabel}`),
+                    `${locale} whisper header missing suffix "${expectedWhisperLabel}": "${header}"`,
+                  );
+                  assert.ok(
+                    !header.startsWith('|') &&
+                      !header.startsWith(' |') &&
+                      !header.includes('| |') &&
+                      !header.includes(' |  | '),
+                    `${locale} whisper header has bad separators: "${header}"`,
+                  );
+                  assert.ok(
+                    !header.startsWith('... | '),
+                    `${locale} whisper header has ellipsis-only site: "${header}"`,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+
       const webStt = t('status.sttTiming', { duration: '1.8s', provider: 'Whisper' }, locale);
       assert.ok(webStt.includes('STT: 1.8s'), `${locale} status.sttTiming missing "STT: 1.8s": "${webStt}"`);
+
+      const sttNoResp = t('error.sttNoResponse', undefined, locale);
+      assert.ok(sttNoResp.trim().length > 0, `${locale}:error.sttNoResponse must not be empty`);
+      assert.ok(
+        stringDisplayWidth(sttNoResp) <= 42,
+        `${locale}:error.sttNoResponse exceeded 42 cols (${stringDisplayWidth(sttNoResp)}): "${sttNoResp}"`,
+      );
     }
+
+    assert.equal(t('error.sttNoResponse', undefined, 'ko'), 'STT 응답 없음: API 키를 확인하세요');
+    setLocale('ko');
+    assert.equal(
+      resolveBridgeErrorMessage('stt_no_response', 'Gemini STT no response after 20s'),
+      'STT 응답 없음: API 키를 확인하세요',
+    );
+    assert.equal(resolveBridgeErrorMessage('other_code', 'Custom error'), 'Custom error');
+
+    const base = { ...createInitialReplyState(), status: 'progress' as const };
+    const errEv = applyStatusEvent(base, {
+      phase: 'error',
+      code: 'stt_no_response',
+      message: 'raw bridge timeout',
+      ts: 't-stt',
+    });
+    assert.equal(errEv.state.status, 'error');
+    assert.equal(errEv.state.statusDetail, 'STT 응답 없음: API 키를 확인하세요');
   });
 });

@@ -11,7 +11,14 @@ import {
   type EvenAppBridge,
   type EvenHubEvent,
 } from '@evenrealities/even_hub_sdk';
-import { BridgeApiError, type Bookmark, type BridgeApiClient, type HistoryItem, type SessionSummary } from './api.js';
+import {
+  BridgeApiError,
+  type Bookmark,
+  type BridgeApiClient,
+  type HistoryItem,
+  type PromptResult,
+  type SessionSummary,
+} from './api.js';
 import { t } from './i18n/index.js';
 import {
   applyHistoryScopeFilter,
@@ -20,6 +27,7 @@ import {
   buildHudWaitingScreen,
   collapseHudHistoryToList,
   concatPcmChunks,
+  createHudConfirmState,
   createHudHistoryState,
   createHudMenuState,
   createHudSiteState,
@@ -27,22 +35,29 @@ import {
   encodePcm16ToWav,
   expandHudHistorySelection,
   extractHudGestureEventType,
+  filterVisibleHudHistoryItems,
   formatHudHeader,
   getCurrentHudHistoryScreen,
   getHudMenuItems,
   getHudOsMenuItems,
   HUD_MENU_IDS,
+  MAX_HISTORY_LIMIT,
+  moveHudConfirmSelection,
   moveHudHistorySelection,
   moveHudMenuSelection,
   moveHudSiteSelection,
   normalizeHistoryScope,
   normalizePcmChunk,
+  refreshHudHistoryState,
+  renderHudConfirmPrompt,
   renderHudMenu,
   renderHudSiteList,
+  resolveBridgeErrorMessage,
   resolveHistoryRequestOpts,
   stepHudHistoryDetailPage,
   truncateForHud,
   type HistoryScope,
+  type HudConfirmViewState,
   type HudHeaderState,
   type HudHistoryViewState,
   type HudMenuOptions,
@@ -61,6 +76,9 @@ export interface HudCallbacks {
   isConnected(): boolean;
   getPromptMode(): 'concise' | 'detailed';
   getWhisperLang(): string;
+  getQuietVoiceBoost?(): boolean;
+  getQuietVoiceStt?(): string;
+  getConfirmBeforeSend?(): boolean;
   getHistoryLimit?(): number;
   getHistoryScope?(): HistoryScope;
   getShowSttTime?(): boolean;
@@ -71,6 +89,12 @@ export interface HudCallbacks {
   getBookmarks?(): Bookmark[];
   onSwitchSite?(target: { sessionId?: string; url: string }): Promise<void>;
   onNewChatDone?(): void;
+  onToggleQuietVoiceBoost?(): Promise<boolean> | boolean | void;
+  onPendingConfirmationChange?(
+    pending: { transcript: string } | null,
+    reason?: 'confirmed' | 'discarded' | 'cleared',
+  ): void;
+  onConfirmedReply?(res: PromptResult): void;
   onSttTiming?(durationMs: number, provider: string): void;
   onStatusChange?(text: string): void;
   onStreamingText?(text: string, question: string): void;
@@ -90,12 +114,14 @@ export interface HudControllerOptions {
   waitingTickMs?: number;
   progressPollMs?: number;
   streamingThrottleMs?: number;
+  hideConfirmMs?: number;
   timers?: HudTimerApi;
 }
 
 const DEFAULT_WAITING_TICK_MS = 1000;
 const DEFAULT_PROGRESS_POLL_MS = 450;
 const DEFAULT_STREAMING_THROTTLE_MS = 450;
+const DEFAULT_HIDE_CONFIRM_MS = 900;
 
 const defaultHudTimers: HudTimerApi = {
   now: () => Date.now(),
@@ -123,6 +149,7 @@ type HudMode =
   | 'busy'
   | 'answer'
   | 'auth'
+  | 'confirm_prompt'
   | 'menu'
   | 'history_list'
   | 'history_detail'
@@ -132,6 +159,7 @@ export class G2HudController {
   private started = false;
   private mode: HudMode = 'idle';
   private menuView: HudMenuViewState = createHudMenuState();
+  private confirmView: HudConfirmViewState | null = null;
   private historyView: HudHistoryViewState | null = null;
   private siteView: HudSiteViewState | null = null;
   private historyOpenedFromMenu = false;
@@ -153,7 +181,15 @@ export class G2HudController {
   private readonly waitingTickMs: number;
   private readonly progressPollMs: number;
   private readonly streamingThrottleMs: number;
+  private readonly hideConfirmMs: number;
   private readonly timers: HudTimerApi;
+  private historyHideInFlight = false;
+  private historyHideOpToken = 0;
+  private historyHideNoticeTimer: unknown = null;
+  private pendingLongPressRelease = false;
+  private lastHistoryLongPressAt = -Infinity;
+  private lastLongPressReleaseAt = -Infinity;
+  private suppressClickUntil = -Infinity;
   private waitingTimer: unknown = null;
   private waitingStartedAt: number | null = null;
   private waitingToken = 0;
@@ -165,7 +201,8 @@ export class G2HudController {
   private streamingPollDisabledForRequest = false;
   private streamingPages: string[] = [];
   private streamingPageIndex = 0;
-  private streamingFollowTail = true;
+  private streamingNavSeq = 0;
+  private preservedStreamingPageIndex: number | null = null;
   private streamingText = '';
   private streamingLastRendered: string | null = null;
   private streamingLastWriteAt = 0;
@@ -203,6 +240,12 @@ export class G2HudController {
       opts.streamingThrottleMs >= 0
         ? opts.streamingThrottleMs
         : DEFAULT_STREAMING_THROTTLE_MS;
+    this.hideConfirmMs =
+      typeof opts?.hideConfirmMs === 'number' &&
+      Number.isFinite(opts.hideConfirmMs) &&
+      opts.hideConfirmMs >= 0
+        ? opts.hideConfirmMs
+        : DEFAULT_HIDE_CONFIRM_MS;
     this.timers = opts?.timers ?? defaultHudTimers;
   }
 
@@ -224,6 +267,13 @@ export class G2HudController {
     }
   }
 
+  private cancelHideNoticeTimer(): void {
+    if (this.historyHideNoticeTimer !== null) {
+      this.cancelTimeout(this.historyHideNoticeTimer);
+      this.historyHideNoticeTimer = null;
+    }
+  }
+
   private getHistoryScope(): HistoryScope {
     return normalizeHistoryScope(this.callbacks.getHistoryScope?.());
   }
@@ -234,6 +284,7 @@ export class G2HudController {
       siteLabel: this.callbacks.getSiteLabel(),
       siteUrl: this.callbacks.getActiveSiteUrl?.() ?? '',
       bookmarks: this.callbacks.getBookmarks?.() ?? [],
+      quietVoiceBoost: this.callbacks.getQuietVoiceBoost?.() ?? false,
     };
   }
 
@@ -289,6 +340,9 @@ export class G2HudController {
     if (this.mode === 'idle') return this.idleText();
     if (this.mode === 'answer') return this.pages[this.pageIndex] ?? this.idleText();
     if (this.mode === 'menu') return renderHudMenu(this.menuView, this.getMenuOptions());
+    if (this.mode === 'confirm_prompt') {
+      return this.confirmView ? renderHudConfirmPrompt(this.confirmView) : this.idleText();
+    }
     if (this.mode === 'history_list' || this.mode === 'history_detail') {
       return this.historyView ? getCurrentHudHistoryScreen(this.historyView) : this.idleText();
     }
@@ -312,6 +366,7 @@ export class G2HudController {
       state,
       showSttTime: this.callbacks.getShowSttTime?.() ?? false,
       lastSttDurationMs: durationMs,
+      quietVoiceBoost: this.callbacks.getQuietVoiceBoost?.() ?? false,
     });
   }
 
@@ -341,13 +396,24 @@ export class G2HudController {
           answer: this.streamingText,
         });
         this.streamingPageIndex = Math.min(this.streamingPageIndex, Math.max(0, this.streamingPages.length - 1));
-        const content = this.streamingPages[this.streamingPageIndex] ?? '';
-        if (content) {
+        const targetPageIndex = this.streamingPageIndex;
+        const navSeq = this.streamingNavSeq;
+        const content = this.streamingPages[targetPageIndex] ?? '';
+        if (content && content !== this.streamingLastRendered) {
           const token = this.streamingToken;
           await this.enqueueShow(content, () => {
-            if (token !== this.streamingToken || this.disposed || !this.started || this.mode !== 'busy' || !this.streamingActive) {
+            if (
+              token !== this.streamingToken ||
+              navSeq !== this.streamingNavSeq ||
+              targetPageIndex !== this.streamingPageIndex ||
+              this.disposed ||
+              !this.started ||
+              this.mode !== 'busy' ||
+              !this.streamingActive
+            ) {
               return false;
             }
+            if (content === this.streamingLastRendered) return false;
             this.streamingLastRendered = content;
             this.streamingLastWriteAt = this.timers.now();
             return true;
@@ -370,6 +436,8 @@ export class G2HudController {
     if (!this.started) return;
     if (this.mode === 'menu') {
       await this.showTextSyncingOsMenu(renderHudMenu(this.menuView, this.getMenuOptions()));
+    } else if (this.mode === 'confirm_prompt' && this.confirmView) {
+      await this.showTextSyncingOsMenu(renderHudConfirmPrompt(this.confirmView));
     } else if (this.mode === 'switch_site' && this.siteView) {
       await this.showTextSyncingOsMenu(renderHudSiteList(this.siteView));
     } else if (this.mode === 'history_detail' && this.historyView) {
@@ -393,6 +461,31 @@ export class G2HudController {
       await this.showTextSyncingOsMenu(renderHudMenu(this.menuView, this.getMenuOptions()));
     } else if (this.mode === 'history_list' || this.mode === 'history_detail') {
       await this.loadAndRenderHudHistory(this.historyOpenedFromMenu);
+    } else if (this.canRebuildForOsMenu()) {
+      const menuItems = this.getOsMenuItemsSnapshot();
+      const nextSig = this.osMenuSignature(menuItems);
+      if (nextSig !== this.registeredOsMenuSig) {
+        await this.enqueueRebuildWithMenu(
+          this.getCurrentScreenContent(),
+          menuItems,
+          () => this.mode !== 'recording' && this.mode !== 'busy',
+        );
+      }
+    }
+  }
+
+  async refreshForQuietVoiceBoost(): Promise<void> {
+    if (!this.started || this.disposed) return;
+    if (this.mode === 'menu') {
+      await this.showTextSyncingOsMenu(renderHudMenu(this.menuView, this.getMenuOptions()));
+    } else if (
+      this.mode === 'idle' ||
+      this.mode === 'answer' ||
+      this.mode === 'recording' ||
+      this.mode === 'busy' ||
+      this.mode === 'auth'
+    ) {
+      await this.refreshHeader();
     } else if (this.canRebuildForOsMenu()) {
       const menuItems = this.getOsMenuItemsSnapshot();
       const nextSig = this.osMenuSignature(menuItems);
@@ -440,9 +533,84 @@ export class G2HudController {
 
   dispose(): void {
     this.disposed = true;
+    this.clearPendingConfirmation('cleared');
     this.clearTimers();
     this.unsubscribe?.();
     this.unsubscribe = null;
+  }
+
+  hasPendingConfirmation(): boolean {
+    return this.mode === 'confirm_prompt' && this.confirmView !== null;
+  }
+
+  clearPendingConfirmation(reason: 'confirmed' | 'discarded' | 'cleared' = 'cleared'): void {
+    if (this.confirmView !== null) {
+      this.confirmView = null;
+      this.callbacks.onPendingConfirmationChange?.(null, reason);
+    }
+  }
+
+  async confirmPendingPrompt(): Promise<boolean> {
+    if (this.mode !== 'confirm_prompt' || !this.confirmView) return false;
+    const transcript = this.confirmView.transcript;
+    // Synchronously transition out of confirm_prompt before any await so duplicate clicks are ignored.
+    this.confirmView = null;
+    this.mode = 'busy';
+    this.pendingQuestion = transcript;
+    this.busyHeaderState = 'thinking';
+    this.callbacks.onPendingConfirmationChange?.(null, 'confirmed');
+    this.stopStreamingProgress();
+    const token = this.startWaitingIndicatorIfNeeded();
+    await this.renderWaitingScreen(token);
+    this.startStreamingPollerIfNeeded();
+    this.callbacks.onStatusChange?.(t('reply.detail.sendingPrompt'));
+    try {
+      const sessionId = this.callbacks.getActiveSessionId?.() ?? undefined;
+      const res = await this.api.textPrompt(transcript, {
+        mode: this.callbacks.getPromptMode(),
+        sessionId,
+      });
+      if (res.authRequired) {
+        this.stopWaitingIndicator();
+        this.stopStreamingProgress();
+        this.lastAuthMessage = '';
+        this.mode = 'auth';
+        await this.showText(`${this.headerLine('idle')}\n${t('hud.auth.requiredOnPhone')}`);
+        return true;
+      }
+      await this.showAnswerPages(res.pages, {
+        question: res.transcript || transcript,
+        answer: res.answer,
+        sources: res.sources,
+      });
+      this.callbacks.onConfirmedReply?.(res);
+      const readyText =
+        res.pages.length === 1
+          ? t('reply.detail.replyReadyOne', { count: res.pages.length })
+          : t('reply.detail.replyReadyOther', { count: res.pages.length });
+      this.callbacks.onStatusChange?.(readyText);
+      return true;
+    } catch (err) {
+      this.stopWaitingIndicator();
+      this.stopStreamingProgress();
+      this.pendingQuestion = '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg =
+        err instanceof BridgeApiError ? resolveBridgeErrorMessage(err.code, err.message) : rawMsg;
+      this.mode = 'idle';
+      await this.showText(`${this.headerLine('idle')}\n${t('hud.error.generic', { message: msg })}`);
+      this.callbacks.onStatusChange?.(t('status.errorWithMessage', { message: msg }));
+      return true;
+    }
+  }
+
+  async discardPendingPrompt(): Promise<boolean> {
+    if (this.mode !== 'confirm_prompt' || !this.confirmView) return false;
+    this.confirmView = null;
+    this.callbacks.onPendingConfirmationChange?.(null, 'discarded');
+    await this.showIdle();
+    this.callbacks.onStatusChange?.(t('confirm.discarded'));
+    return true;
   }
 
   private enqueueShow(content: string, guard?: () => boolean): Promise<void> {
@@ -598,7 +766,8 @@ export class G2HudController {
     this.streamingPollDisabledForRequest = false;
     this.streamingPages = [];
     this.streamingPageIndex = 0;
-    this.streamingFollowTail = true;
+    this.streamingNavSeq += 1;
+    this.preservedStreamingPageIndex = null;
     this.streamingText = '';
     this.streamingLastRendered = null;
     this.streamingLastWriteAt = 0;
@@ -693,11 +862,7 @@ export class G2HudController {
       question: this.pendingQuestion || undefined,
       answer: text,
     });
-    if (this.streamingFollowTail) {
-      this.streamingPageIndex = Math.max(0, this.streamingPages.length - 1);
-    } else {
-      this.streamingPageIndex = Math.min(this.streamingPageIndex, Math.max(0, this.streamingPages.length - 1));
-    }
+    this.streamingPageIndex = Math.max(0, Math.min(this.streamingPageIndex, Math.max(0, this.streamingPages.length - 1)));
     try {
       this.callbacks.onStreamingText?.(text, this.pendingQuestion);
     } catch {
@@ -708,6 +873,14 @@ export class G2HudController {
 
   private scheduleStreamingHudWrite(token: number): void {
     if (token !== this.streamingToken || this.disposed || !this.started || this.mode !== 'busy' || !this.streamingActive) {
+      return;
+    }
+    const content = this.streamingPages[this.streamingPageIndex] ?? '';
+    if (!content || content === this.streamingLastRendered) {
+      if (this.streamingThrottleTimer !== null) {
+        this.cancelTimeout(this.streamingThrottleTimer);
+        this.streamingThrottleTimer = null;
+      }
       return;
     }
     const elapsed = this.streamingLastWriteAt === 0 ? Infinity : this.timers.now() - this.streamingLastWriteAt;
@@ -736,11 +909,15 @@ export class G2HudController {
     ) {
       return;
     }
-    const content = this.streamingPages[this.streamingPageIndex] ?? '';
+    const targetPageIndex = this.streamingPageIndex;
+    const navSeq = this.streamingNavSeq;
+    const content = this.streamingPages[targetPageIndex] ?? '';
     if (!content || content === this.streamingLastRendered) return;
     await this.enqueueShow(content, () => {
       if (
         token !== this.streamingToken ||
+        navSeq !== this.streamingNavSeq ||
+        targetPageIndex !== this.streamingPageIndex ||
         this.disposed ||
         !this.started ||
         this.mode !== 'busy' ||
@@ -757,7 +934,11 @@ export class G2HudController {
 
   async beginExternalPromptWaiting(question: string): Promise<void> {
     if (!this.started || this.disposed) return;
+    this.clearPendingConfirmation('cleared');
+    this.stopWaitingIndicator();
     this.stopStreamingProgress();
+    this.cancelHideNoticeTimer();
+    this.historyHideOpToken += 1;
     this.historyView = null;
     this.siteView = null;
     this.pendingQuestion = question.trim();
@@ -769,8 +950,11 @@ export class G2HudController {
   }
 
   async showIdle(): Promise<void> {
+    this.clearPendingConfirmation('cleared');
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
+    this.cancelHideNoticeTimer();
+    this.historyHideOpToken += 1;
     this.historyView = null;
     this.siteView = null;
     this.pendingQuestion = '';
@@ -782,6 +966,8 @@ export class G2HudController {
   private async returnToMainHud(): Promise<void> {
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
+    this.cancelHideNoticeTimer();
+    this.historyHideOpToken += 1;
     this.historyView = null;
     this.siteView = null;
     this.historyOpenedFromMenu = false;
@@ -795,8 +981,11 @@ export class G2HudController {
   }
 
   async openInHudMenu(selectedIndex = 0): Promise<void> {
+    this.clearPendingConfirmation('cleared');
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
+    this.cancelHideNoticeTimer();
+    this.historyHideOpToken += 1;
     this.historyView = null;
     this.siteView = null;
     this.menuView = createHudMenuState(selectedIndex);
@@ -808,8 +997,12 @@ export class G2HudController {
     pages: string[],
     opts?: { question?: string; answer?: string; sources?: number | null },
   ): Promise<void> {
+    this.clearPendingConfirmation('cleared');
+    const preservedPageIndex = this.streamingActive ? this.streamingPageIndex : this.preservedStreamingPageIndex;
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
+    this.cancelHideNoticeTimer();
+    this.historyHideOpToken += 1;
     this.historyView = null;
     this.siteView = null;
     this.pendingQuestion = '';
@@ -825,9 +1018,10 @@ export class G2HudController {
       pages,
       sources: opts?.sources,
     });
-    this.pageIndex = 0;
+    const targetIndex = preservedPageIndex !== null ? preservedPageIndex : 0;
+    this.pageIndex = Math.max(0, Math.min(targetIndex, Math.max(0, this.pages.length - 1)));
     this.mode = 'answer';
-    await this.showTextSyncingOsMenu(this.pages[0]);
+    await this.showTextSyncingOsMenu(this.pages[this.pageIndex]);
   }
 
   async mirrorBridgeStatus(
@@ -835,11 +1029,25 @@ export class G2HudController {
     message: string,
     sttDurationMs?: number | null,
     transcript?: string | null,
+    code?: string | null,
   ): Promise<void> {
     if (this.mode === 'recording') return;
+    if (this.mode === 'confirm_prompt') {
+      if (phase === 'idle' && message === 'Started new chat') {
+        await this.discardPendingPrompt();
+        return;
+      }
+      if (phase === 'auth_required' || phase === 'transcribing' || phase === 'sending') {
+        this.clearPendingConfirmation('cleared');
+      } else {
+        return;
+      }
+    }
     if (phase === 'transcribing') {
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
+      this.cancelHideNoticeTimer();
+      this.historyHideOpToken += 1;
       this.lastSttDurationMs = null;
       this.pendingQuestion = '';
       this.historyView = null;
@@ -858,6 +1066,8 @@ export class G2HudController {
     if (phase === 'auth_required') {
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
+      this.cancelHideNoticeTimer();
+      this.historyHideOpToken += 1;
       this.historyView = null;
       this.siteView = null;
       this.pendingQuestion = '';
@@ -867,6 +1077,16 @@ export class G2HudController {
       return;
     }
     if (phase === 'sending' || phase === 'waiting' || phase === 'streaming') {
+      if (phase === 'sending') {
+        this.preservedStreamingPageIndex = null;
+        if (this.streamingActive) {
+          this.stopStreamingProgress();
+        }
+      } else if (!this.streamingActive) {
+        this.preservedStreamingPageIndex = null;
+      }
+      this.cancelHideNoticeTimer();
+      this.historyHideOpToken += 1;
       this.historyView = null;
       this.siteView = null;
       this.busyHeaderState = 'thinking';
@@ -880,7 +1100,14 @@ export class G2HudController {
       this.startStreamingPollerIfNeeded();
       return;
     }
-    if (phase === 'done' || phase === 'navigating') {
+    if (phase === 'done') {
+      const preserved = this.streamingActive ? this.streamingPageIndex : this.preservedStreamingPageIndex;
+      this.stopWaitingIndicator();
+      this.stopStreamingProgress();
+      this.preservedStreamingPageIndex = preserved;
+      return;
+    }
+    if (phase === 'navigating') {
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
       return;
@@ -888,16 +1115,21 @@ export class G2HudController {
     if (phase === 'error') {
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
+      this.cancelHideNoticeTimer();
+      this.historyHideOpToken += 1;
       this.historyView = null;
       this.siteView = null;
       this.pendingQuestion = '';
       this.mode = 'idle';
-      await this.showText(`${this.headerLine('idle')}\n${t('hud.error.generic', { message })}`);
+      const displayMessage = resolveBridgeErrorMessage(code, message);
+      await this.showText(`${this.headerLine('idle')}\n${t('hud.error.generic', { message: displayMessage })}`);
       return;
     }
     if (phase === 'idle' && message === 'No speech detected' && this.mode === 'busy') {
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
+      this.cancelHideNoticeTimer();
+      this.historyHideOpToken += 1;
       this.historyView = null;
       this.siteView = null;
       this.pendingQuestion = '';
@@ -918,6 +1150,7 @@ export class G2HudController {
   private clearTimers(): void {
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
+    this.cancelHideNoticeTimer();
     if (this.maxTimer !== null) {
       globalThis.clearTimeout(this.maxTimer);
       this.maxTimer = null;
@@ -929,6 +1162,7 @@ export class G2HudController {
       await this.showText(`${this.headerLine('idle')}\n${t('hud.error.pairFirst')}`);
       return;
     }
+    this.clearPendingConfirmation('cleared');
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
     this.pcmChunks = [];
@@ -978,15 +1212,59 @@ export class G2HudController {
     try {
       const wav = encodePcm16ToWav(pcm, 16000, 1);
       const sessionId = this.callbacks.getActiveSessionId?.() ?? undefined;
-      this.startStreamingPollerIfNeeded();
+      const confirmBeforeSend = this.callbacks.getConfirmBeforeSend?.() ?? false;
+      if (!confirmBeforeSend) {
+        this.startStreamingPollerIfNeeded();
+      }
       const res = await this.api.voicePrompt(wav, {
         lang: this.callbacks.getWhisperLang(),
+        quietVoiceBoost: this.callbacks.getQuietVoiceBoost?.() ?? false,
+        quietVoiceStt: this.callbacks.getQuietVoiceStt?.(),
         mode: this.callbacks.getPromptMode(),
         sessionId,
+        ...(confirmBeforeSend ? { confirm: true } : {}),
       });
       if (typeof res.sttDurationMs === 'number' && Number.isFinite(res.sttDurationMs) && res.sttDurationMs >= 0) {
         this.lastSttDurationMs = res.sttDurationMs;
         this.callbacks.onSttTiming?.(res.sttDurationMs, res.sttProvider ?? 'local');
+      }
+      if (confirmBeforeSend) {
+        this.stopWaitingIndicator();
+        this.stopStreamingProgress();
+        if (
+          res.pendingConfirmation === true &&
+          typeof res.transcript === 'string' &&
+          res.transcript.trim().length > 0
+        ) {
+          const transcript = res.transcript.trim();
+          this.pendingQuestion = '';
+          this.confirmView = createHudConfirmState(transcript, {
+            sttDurationMs: res.sttDurationMs ?? null,
+            sttProvider: res.sttProvider ?? null,
+          });
+          this.mode = 'confirm_prompt';
+          await this.showTextSyncingOsMenu(renderHudConfirmPrompt(this.confirmView));
+          this.callbacks.onPendingConfirmationChange?.({ transcript });
+          this.callbacks.onStatusChange?.(t('confirm.webTitle'));
+          return;
+        }
+        // Fail safely: do not send anything extra if the bridge did not return a pending-confirmation transcript.
+        if (res.authRequired) {
+          this.lastAuthMessage = '';
+          this.mode = 'auth';
+          await this.showText(`${this.headerLine('idle')}\n${t('hud.auth.requiredOnPhone')}`);
+          return;
+        }
+        if (Array.isArray(res.pages) && res.pages.length > 0) {
+          await this.showAnswerPages(res.pages, {
+            question: res.transcript,
+            answer: res.answer,
+            sources: res.sources,
+          });
+          return;
+        }
+        await this.showIdle();
+        return;
       }
       if (res.authRequired) {
         this.stopWaitingIndicator();
@@ -1021,7 +1299,9 @@ export class G2HudController {
         this.callbacks.onStatusChange?.(noSpeech);
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg =
+        err instanceof BridgeApiError ? resolveBridgeErrorMessage(err.code, err.message) : rawMsg;
       this.mode = 'idle';
       await this.showText(`${this.headerLine('idle')}\n${t('hud.error.generic', { message: msg })}`);
       this.callbacks.onStatusChange?.(t('status.errorWithMessage', { message: msg }));
@@ -1029,6 +1309,7 @@ export class G2HudController {
   }
 
   private async openSwitchSiteSubmenu(fromMenu: boolean): Promise<void> {
+    this.clearPendingConfirmation('cleared');
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
     this.siteOpenedFromMenu = fromMenu;
@@ -1097,38 +1378,47 @@ export class G2HudController {
     }
   }
 
+  private async readBookmarksSafe(): Promise<Bookmark[]> {
+    try {
+      if (this.callbacks.getBookmarks) {
+        return this.callbacks.getBookmarks();
+      }
+      if (this.api.hasConfig()) {
+        return (await this.api.getBookmarks()).bookmarks;
+      }
+    } catch {
+      // ignore bookmark load errors
+    }
+    return [];
+  }
+
   private async loadAndRenderHudHistory(fromMenu: boolean): Promise<void> {
     if (!this.api.hasConfig()) return;
+    this.clearPendingConfirmation('cleared');
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
+    this.cancelHideNoticeTimer();
+    this.historyHideOpToken += 1;
     this.historyOpenedFromMenu = fromMenu;
     try {
       const limit = this.callbacks.getHistoryLimit?.() ?? DEFAULT_HISTORY_LIMIT;
       const scope = this.getHistoryScope();
       const activeUrl = this.callbacks.getActiveSiteUrl?.() ?? '';
       const sessionId = this.callbacks.getActiveSessionId?.() ?? undefined;
-      let bookmarks: Bookmark[] = [];
-      try {
-        if (this.callbacks.getBookmarks) {
-          bookmarks = this.callbacks.getBookmarks();
-        } else if (this.api.hasConfig()) {
-          bookmarks = (await this.api.getBookmarks()).bookmarks;
-        }
-      } catch {
-        bookmarks = [];
-      }
+      const bookmarks = await this.readBookmarksSafe();
       const reqOpts = resolveHistoryRequestOpts(scope, activeUrl, sessionId);
       const rawItems = this.callbacks.onHistoryRefresh
         ? await this.callbacks.onHistoryRefresh()
-        : (await this.api.getHistory(limit, reqOpts)).items;
-      const items = applyHistoryScopeFilter(rawItems, scope, activeUrl);
-      if (items.length === 0) {
+        : (await this.api.getHistory(MAX_HISTORY_LIMIT, reqOpts)).items;
+      const scopedItems = applyHistoryScopeFilter(rawItems, scope, activeUrl);
+      const visibleItems = filterVisibleHudHistoryItems(scopedItems, limit);
+      if (visibleItems.length === 0) {
         this.historyView = null;
         this.mode = 'idle';
         await this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${t('hud.history.empty')}`);
         return;
       }
-      this.historyView = createHudHistoryState(items, limit, bookmarks, {
+      this.historyView = createHudHistoryState(scopedItems, limit, bookmarks, {
         scope,
         siteLabel: this.callbacks.getSiteLabel(),
         siteUrl: activeUrl,
@@ -1143,9 +1433,149 @@ export class G2HudController {
     }
   }
 
+  private async hideSelectedHistoryItem(): Promise<void> {
+    if (this.mode !== 'history_list' || !this.historyView || !this.api.hasConfig()) return;
+    const prevView = this.historyView;
+    const target = prevView.items[prevView.selectedIndex];
+    if (!target || !target.id) return;
+
+    const opToken = ++this.historyHideOpToken;
+    this.historyHideInFlight = true;
+    this.cancelHideNoticeTimer();
+    try {
+      await this.api.setHistoryItemHidden(target.id, true);
+      if (this.disposed || opToken !== this.historyHideOpToken || this.mode !== 'history_list') {
+        return;
+      }
+      await this.showText(`${this.headerLine('idle')}\n${t('hud.history.hiddenNotice')}`);
+
+      const limit = this.callbacks.getHistoryLimit?.() ?? DEFAULT_HISTORY_LIMIT;
+      const scope = this.getHistoryScope();
+      const activeUrl = this.callbacks.getActiveSiteUrl?.() ?? '';
+      const sessionId = this.callbacks.getActiveSessionId?.() ?? undefined;
+      const bookmarks = await this.readBookmarksSafe();
+      const reqOpts = resolveHistoryRequestOpts(scope, activeUrl, sessionId);
+      let rawItems: HistoryItem[];
+      try {
+        rawItems = this.callbacks.onHistoryRefresh
+          ? await this.callbacks.onHistoryRefresh()
+          : (await this.api.getHistory(MAX_HISTORY_LIMIT, reqOpts)).items;
+      } catch {
+        rawItems = prevView.items.filter((item) => item.id !== target.id) as HistoryItem[];
+      }
+      if (this.disposed || opToken !== this.historyHideOpToken || this.mode !== 'history_list') {
+        return;
+      }
+      const scopedItems = applyHistoryScopeFilter(rawItems, scope, activeUrl);
+      const nextView = refreshHudHistoryState(prevView, scopedItems, limit, bookmarks, {
+        scope,
+        siteLabel: this.callbacks.getSiteLabel(),
+        siteUrl: activeUrl,
+      });
+      this.historyView = nextView;
+
+      this.historyHideNoticeTimer = this.scheduleTimeout(() => {
+        this.historyHideNoticeTimer = null;
+        if (this.disposed || opToken !== this.historyHideOpToken || this.mode !== 'history_list') {
+          return;
+        }
+        if (this.historyView && this.historyView.items.length > 0) {
+          void this.showTextSyncingOsMenu(getCurrentHudHistoryScreen(this.historyView)).catch(() => {});
+        } else {
+          this.historyView = null;
+          this.mode = 'idle';
+          void this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${t('hud.history.empty')}`).catch(() => {});
+        }
+      }, this.hideConfirmMs);
+    } catch (err) {
+      if (!this.disposed && opToken === this.historyHideOpToken && this.mode === 'history_list') {
+        const message = err instanceof Error ? err.message : String(err);
+        await this.showText(`${this.headerLine('idle')}\n${t('hud.history.hideFailed', { message })}`);
+      }
+    } finally {
+      if (opToken === this.historyHideOpToken) {
+        this.historyHideInFlight = false;
+      }
+    }
+  }
+
+  async syncHistoryFromExternal(items?: HistoryItem[]): Promise<void> {
+    if (!this.started || this.disposed) return;
+    if (this.mode !== 'history_list' && this.mode !== 'history_detail') return;
+    if (!this.historyView) return;
+
+    const opToken = ++this.historyHideOpToken;
+    this.cancelHideNoticeTimer();
+    try {
+      const prevView = this.historyView;
+      const limit = this.callbacks.getHistoryLimit?.() ?? DEFAULT_HISTORY_LIMIT;
+      const scope = this.getHistoryScope();
+      const activeUrl = this.callbacks.getActiveSiteUrl?.() ?? '';
+      const sessionId = this.callbacks.getActiveSessionId?.() ?? undefined;
+      const bookmarks = await this.readBookmarksSafe();
+      const reqOpts = resolveHistoryRequestOpts(scope, activeUrl, sessionId);
+      const rawItems =
+        items !== undefined
+          ? items
+          : this.api.hasConfig()
+            ? (await this.api.getHistory(MAX_HISTORY_LIMIT, reqOpts)).items
+            : [];
+      if (
+        this.disposed ||
+        opToken !== this.historyHideOpToken ||
+        (this.mode !== 'history_list' && this.mode !== 'history_detail')
+      ) {
+        return;
+      }
+      const scopedItems = applyHistoryScopeFilter(rawItems, scope, activeUrl);
+      const visibleItems = filterVisibleHudHistoryItems(scopedItems, limit);
+      if (visibleItems.length === 0) {
+        this.historyView = null;
+        this.mode = 'idle';
+        await this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${t('hud.history.empty')}`);
+        return;
+      }
+      if (this.mode === 'history_detail') {
+        const currentItemId = prevView.items[prevView.selectedIndex]?.id;
+        const matchIdx = currentItemId ? visibleItems.findIndex((item) => item.id === currentItemId) : -1;
+        if (matchIdx >= 0) {
+          const prevDetailPage = prevView.detailPageIndex;
+          const base = refreshHudHistoryState(
+            { ...prevView, selectedIndex: matchIdx },
+            scopedItems,
+            limit,
+            bookmarks,
+            {
+              scope,
+              siteLabel: this.callbacks.getSiteLabel(),
+              siteUrl: activeUrl,
+            },
+          );
+          const expanded = expandHudHistorySelection(base);
+          this.historyView = {
+            ...expanded,
+            detailPageIndex: Math.min(prevDetailPage, Math.max(0, expanded.detailPages.length - 1)),
+          };
+          await this.showTextSyncingOsMenu(getCurrentHudHistoryScreen(this.historyView));
+          return;
+        }
+        this.mode = 'history_list';
+      }
+      this.historyView = refreshHudHistoryState(prevView, scopedItems, limit, bookmarks, {
+        scope,
+        siteLabel: this.callbacks.getSiteLabel(),
+        siteUrl: activeUrl,
+      });
+      await this.showTextSyncingOsMenu(getCurrentHudHistoryScreen(this.historyView));
+    } catch {
+      // keep existing view on transient sync errors
+    }
+  }
+
   private async handleMenuClick(itemID: number | undefined, fromMenu = false): Promise<void> {
     if (itemID === HUD_MENU_IDS.NEW_CHAT) {
       if (!this.api.hasConfig()) return;
+      this.clearPendingConfirmation('cleared');
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
       this.historyView = null;
@@ -1175,6 +1605,15 @@ export class G2HudController {
     if (itemID === HUD_MENU_IDS.SWITCH_SITE) {
       if (!this.api.hasConfig()) return;
       await this.openSwitchSiteSubmenu(fromMenu);
+      return;
+    }
+    if (itemID === HUD_MENU_IDS.TOGGLE_WHISPER) {
+      await this.callbacks.onToggleQuietVoiceBoost?.();
+      if (fromMenu) {
+        await this.returnToMainHud();
+      } else {
+        await this.refreshForQuietVoiceBoost();
+      }
     }
   }
 
@@ -1195,9 +1634,58 @@ export class G2HudController {
     const evType = extractHudGestureEventType(event);
     if (evType === null) return;
 
-    const source = event.textEvent ? 'text' : event.listEvent ? 'list' : event.sysEvent ? 'sys' : null;
+    const now = this.timers.now();
+    const isLongPress =
+      evType === OsEventTypeList.LONG_PRESS_EVENT ||
+      evType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT;
+    const source = isLongPress
+      ? event.textEvent?.eventType === evType
+        ? 'text'
+        : event.listEvent?.eventType === evType
+          ? 'list'
+          : event.sysEvent?.eventType === evType
+            ? 'sys'
+            : null
+      : event.textEvent
+        ? 'text'
+        : event.listEvent
+          ? 'list'
+          : event.sysEvent
+            ? 'sys'
+            : null;
+
+    if (evType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
+      if (
+        this.pendingLongPressRelease ||
+        now - this.lastHistoryLongPressAt < 3000 ||
+        now - this.lastLongPressReleaseAt < 200
+      ) {
+        this.pendingLongPressRelease = false;
+        this.lastLongPressReleaseAt = now;
+        this.suppressClickUntil = Math.max(this.suppressClickUntil, now + 450);
+      }
+      return;
+    }
+
+    if (evType === OsEventTypeList.LONG_PRESS_EVENT) {
+      if (this.mode !== 'history_list' || !this.historyView || this.historyView.items.length === 0) {
+        return;
+      }
+      if (
+        this.historyHideInFlight ||
+        (this.pendingLongPressRelease && now - this.lastHistoryLongPressAt < 1500) ||
+        now - this.lastHistoryLongPressAt < 400
+      ) {
+        return;
+      }
+      this.pendingLongPressRelease = true;
+      this.lastHistoryLongPressAt = now;
+      this.suppressClickUntil = Math.max(this.suppressClickUntil, now + 800);
+      await this.hideSelectedHistoryItem();
+      return;
+    }
+
     if (source !== null) {
-      const now = Date.now();
       if (
         this.lastGestureSource !== null &&
         this.lastGestureSource !== source &&
@@ -1215,6 +1703,10 @@ export class G2HudController {
       if (this.mode === 'recording' || this.mode === 'busy') {
         return;
       }
+      if (this.mode === 'confirm_prompt') {
+        await this.discardPendingPrompt();
+        return;
+      }
       if (this.mode === 'history_detail' && this.historyView) {
         this.historyView = collapseHudHistoryToList(this.historyView);
         this.mode = 'history_list';
@@ -1222,6 +1714,8 @@ export class G2HudController {
         return;
       }
       if (this.mode === 'history_list') {
+        this.cancelHideNoticeTimer();
+        this.historyHideOpToken += 1;
         this.historyView = null;
         if (this.historyOpenedFromMenu) {
           this.historyOpenedFromMenu = false;
@@ -1251,6 +1745,14 @@ export class G2HudController {
     }
 
     if (evType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+      if (this.mode === 'confirm_prompt' && this.confirmView) {
+        const next = moveHudConfirmSelection(this.confirmView, 1);
+        if (next !== this.confirmView) {
+          this.confirmView = next;
+          await this.showText(renderHudConfirmPrompt(this.confirmView));
+        }
+        return;
+      }
       if (this.mode === 'menu') {
         const next = moveHudMenuSelection(this.menuView, 1);
         if (next !== this.menuView) {
@@ -1268,10 +1770,20 @@ export class G2HudController {
         return;
       }
       if (this.mode === 'history_list' && this.historyView) {
+        const hadNotice = this.historyHideNoticeTimer !== null;
+        if (hadNotice) {
+          this.cancelHideNoticeTimer();
+        }
         const next = moveHudHistorySelection(this.historyView, 1);
         if (next !== this.historyView) {
           this.historyView = next;
           await this.showText(getCurrentHudHistoryScreen(this.historyView));
+        } else if (hadNotice) {
+          await this.showText(
+            this.historyView.items.length > 0
+              ? getCurrentHudHistoryScreen(this.historyView)
+              : `${this.headerLine('idle')}\n${t('hud.history.empty')}`,
+          );
         }
         return;
       }
@@ -1286,15 +1798,28 @@ export class G2HudController {
       if (this.mode === 'busy' && this.streamingActive && this.streamingPages.length > 0) {
         if (this.streamingPageIndex < this.streamingPages.length - 1) {
           this.streamingPageIndex += 1;
-          if (this.streamingPageIndex >= this.streamingPages.length - 1) {
-            this.streamingFollowTail = true;
+          this.streamingNavSeq += 1;
+          if (this.streamingThrottleTimer !== null) {
+            this.cancelTimeout(this.streamingThrottleTimer);
+            this.streamingThrottleTimer = null;
           }
-          const content = this.streamingPages[this.streamingPageIndex] ?? '';
+          const targetPageIndex = this.streamingPageIndex;
+          const navSeq = this.streamingNavSeq;
+          const content = this.streamingPages[targetPageIndex] ?? '';
           const token = this.streamingToken;
           await this.enqueueShow(content, () => {
-            if (token !== this.streamingToken || this.disposed || !this.started || this.mode !== 'busy' || !this.streamingActive) {
+            if (
+              token !== this.streamingToken ||
+              navSeq !== this.streamingNavSeq ||
+              targetPageIndex !== this.streamingPageIndex ||
+              this.disposed ||
+              !this.started ||
+              this.mode !== 'busy' ||
+              !this.streamingActive
+            ) {
               return false;
             }
+            if (content === this.streamingLastRendered) return false;
             this.streamingLastRendered = content;
             this.streamingLastWriteAt = this.timers.now();
             return true;
@@ -1310,6 +1835,14 @@ export class G2HudController {
     }
 
     if (evType === OsEventTypeList.SCROLL_TOP_EVENT) {
+      if (this.mode === 'confirm_prompt' && this.confirmView) {
+        const next = moveHudConfirmSelection(this.confirmView, -1);
+        if (next !== this.confirmView) {
+          this.confirmView = next;
+          await this.showText(renderHudConfirmPrompt(this.confirmView));
+        }
+        return;
+      }
       if (this.mode === 'menu') {
         const next = moveHudMenuSelection(this.menuView, -1);
         if (next !== this.menuView) {
@@ -1327,10 +1860,20 @@ export class G2HudController {
         return;
       }
       if (this.mode === 'history_list' && this.historyView) {
+        const hadNotice = this.historyHideNoticeTimer !== null;
+        if (hadNotice) {
+          this.cancelHideNoticeTimer();
+        }
         const next = moveHudHistorySelection(this.historyView, -1);
         if (next !== this.historyView) {
           this.historyView = next;
           await this.showText(getCurrentHudHistoryScreen(this.historyView));
+        } else if (hadNotice) {
+          await this.showText(
+            this.historyView.items.length > 0
+              ? getCurrentHudHistoryScreen(this.historyView)
+              : `${this.headerLine('idle')}\n${t('hud.history.empty')}`,
+          );
         }
         return;
       }
@@ -1345,13 +1888,28 @@ export class G2HudController {
       if (this.mode === 'busy' && this.streamingActive && this.streamingPages.length > 0) {
         if (this.streamingPageIndex > 0) {
           this.streamingPageIndex -= 1;
-          this.streamingFollowTail = false;
-          const content = this.streamingPages[this.streamingPageIndex] ?? '';
+          this.streamingNavSeq += 1;
+          if (this.streamingThrottleTimer !== null) {
+            this.cancelTimeout(this.streamingThrottleTimer);
+            this.streamingThrottleTimer = null;
+          }
+          const targetPageIndex = this.streamingPageIndex;
+          const navSeq = this.streamingNavSeq;
+          const content = this.streamingPages[targetPageIndex] ?? '';
           const token = this.streamingToken;
           await this.enqueueShow(content, () => {
-            if (token !== this.streamingToken || this.disposed || !this.started || this.mode !== 'busy' || !this.streamingActive) {
+            if (
+              token !== this.streamingToken ||
+              navSeq !== this.streamingNavSeq ||
+              targetPageIndex !== this.streamingPageIndex ||
+              this.disposed ||
+              !this.started ||
+              this.mode !== 'busy' ||
+              !this.streamingActive
+            ) {
               return false;
             }
+            if (content === this.streamingLastRendered) return false;
             this.streamingLastRendered = content;
             this.streamingLastWriteAt = this.timers.now();
             return true;
@@ -1367,6 +1925,22 @@ export class G2HudController {
     }
 
     if (evType === OsEventTypeList.CLICK_EVENT) {
+      if (
+        this.historyHideInFlight ||
+        (this.pendingLongPressRelease && now - this.lastHistoryLongPressAt < 1500) ||
+        now < this.suppressClickUntil
+      ) {
+        return;
+      }
+      if (this.mode === 'confirm_prompt') {
+        if (!this.confirmView) return;
+        if (this.confirmView.selectedIndex === 0) {
+          await this.confirmPendingPrompt();
+        } else {
+          await this.discardPendingPrompt();
+        }
+        return;
+      }
       if (this.mode === 'menu') {
         const menuItems = getHudMenuItems(undefined, this.getMenuOptions());
         const selected = menuItems[this.menuView.selectedIndex];

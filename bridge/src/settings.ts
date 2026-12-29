@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DEFAULT_CLOVA_SPEECH_INVOKE_URL,
+  DEFAULT_ELEVENLABS_STT_MODEL,
   DEFAULT_GEMINI_STT_MODEL,
   DEFAULT_GROQ_STT_MODEL,
   DEFAULT_HISTORY_LIMIT,
   DEFAULT_KEEP_SITE_CONNECTED,
   DEFAULT_OPENAI_STT_MODEL,
+  DEFAULT_QUIET_VOICE_BOOST,
   DEFAULT_SHOW_STT_TIME,
   DEFAULT_STT_PROVIDER,
   parseHistoryLimit,
@@ -13,6 +16,7 @@ import {
   parseKeepAliveIntervalMin,
   parseKeepAliveReloadHours,
   parseSttProvider,
+  validateClovaSpeechInvokeUrl,
   type BridgeConfig,
   type SttProvider,
 } from './config.js';
@@ -39,21 +43,48 @@ export interface BridgeSettings {
   geminiSttModel: string;
   openaiSttModel: string;
   groqSttModel: string;
+  elevenlabsSttModel: string;
+  clovaSpeechInvokeUrl: string;
+  clovaBoostings: string;
   showSttTime: boolean;
+  quietVoiceBoost: boolean;
   historyLimit: number;
   hasGeminiApiKey: boolean;
   hasOpenaiApiKey: boolean;
   hasGroqApiKey: boolean;
+  hasElevenlabsApiKey: boolean;
+  hasClovaSpeechSecretKey: boolean;
+  hasClovaCsrClientId: boolean;
+  hasClovaCsrClientSecret: boolean;
 }
 
 export interface BridgeSettingsPatch
-  extends Partial<Omit<BridgeSettings, 'hasGeminiApiKey' | 'hasOpenaiApiKey' | 'hasGroqApiKey'>> {
+  extends Partial<
+    Omit<
+      BridgeSettings,
+      | 'hasGeminiApiKey'
+      | 'hasOpenaiApiKey'
+      | 'hasGroqApiKey'
+      | 'hasElevenlabsApiKey'
+      | 'hasClovaSpeechSecretKey'
+      | 'hasClovaCsrClientId'
+      | 'hasClovaCsrClientSecret'
+    >
+  > {
   geminiApiKey?: string;
   openaiApiKey?: string;
   groqApiKey?: string;
+  elevenlabsApiKey?: string;
+  clovaSpeechSecretKey?: string;
+  clovaCsrClientId?: string;
+  clovaCsrClientSecret?: string;
   clearGeminiApiKey?: boolean;
   clearOpenaiApiKey?: boolean;
   clearGroqApiKey?: boolean;
+  clearElevenlabsApiKey?: boolean;
+  clearClovaSpeechSecretKey?: boolean;
+  clearClovaCsrClientId?: boolean;
+  clearClovaCsrClientSecret?: boolean;
 }
 
 interface PersistedSettingsFile {
@@ -70,7 +101,11 @@ interface PersistedSettingsFile {
   geminiSttModel: string;
   openaiSttModel: string;
   groqSttModel: string;
+  elevenlabsSttModel: string;
+  clovaSpeechInvokeUrl: string;
+  clovaBoostings: string;
   showSttTime: boolean;
+  quietVoiceBoost: boolean;
   historyLimit: number;
 }
 
@@ -78,6 +113,10 @@ interface SttSecrets {
   geminiApiKey: string;
   openaiApiKey: string;
   groqApiKey: string;
+  elevenlabsApiKey: string;
+  clovaSpeechSecretKey: string;
+  clovaCsrClientId: string;
+  clovaCsrClientSecret: string;
 }
 
 export class SettingsStore {
@@ -85,6 +124,17 @@ export class SettingsStore {
   private readonly secretsFilePath: string;
   private value: PersistedSettingsFile;
   private secrets: SttSecrets;
+  private persistedClovaSecrets: {
+    clovaSpeechSecretKey: string;
+    clovaCsrClientId: string;
+    clovaCsrClientSecret: string;
+  } = {
+    clovaSpeechSecretKey: '',
+    clovaCsrClientId: '',
+    clovaCsrClientSecret: '',
+  };
+  private persistedClovaSpeechInvokeUrl: string | undefined;
+  private persistedClovaBoostings: string | undefined;
 
   constructor(dataDir: string, config: BridgeConfig) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -104,13 +154,21 @@ export class SettingsStore {
       geminiSttModel: config.geminiSttModel?.trim() || DEFAULT_GEMINI_STT_MODEL,
       openaiSttModel: config.openaiSttModel?.trim() || DEFAULT_OPENAI_STT_MODEL,
       groqSttModel: config.groqSttModel?.trim() || DEFAULT_GROQ_STT_MODEL,
+      elevenlabsSttModel: config.elevenlabsSttModel?.trim() || DEFAULT_ELEVENLABS_STT_MODEL,
+      clovaSpeechInvokeUrl: (config.clovaSpeechInvokeUrl ?? '').trim() || DEFAULT_CLOVA_SPEECH_INVOKE_URL,
+      clovaBoostings: (config.clovaBoostings ?? '').trim(),
       showSttTime: parseKeepAliveBool(config.showSttTime, DEFAULT_SHOW_STT_TIME),
+      quietVoiceBoost: parseKeepAliveBool(config.quietVoiceBoost, DEFAULT_QUIET_VOICE_BOOST),
       historyLimit: parseHistoryLimit(config.historyLimit, DEFAULT_HISTORY_LIMIT),
     };
     this.secrets = {
       geminiApiKey: (config.geminiApiKey ?? '').trim(),
       openaiApiKey: (config.openaiApiKey ?? '').trim(),
       groqApiKey: (config.groqApiKey ?? '').trim(),
+      elevenlabsApiKey: (config.elevenlabsApiKey ?? '').trim(),
+      clovaSpeechSecretKey: (config.clovaSpeechSecretKey ?? '').trim(),
+      clovaCsrClientId: (config.clovaCsrClientId ?? '').trim(),
+      clovaCsrClientSecret: (config.clovaCsrClientSecret ?? '').trim(),
     };
     this.load();
     this.loadSecrets();
@@ -164,8 +222,33 @@ export class SettingsStore {
       if (typeof parsed.groqSttModel === 'string' && parsed.groqSttModel.trim()) {
         this.value.groqSttModel = parsed.groqSttModel.trim();
       }
+      if (typeof parsed.elevenlabsSttModel === 'string' && parsed.elevenlabsSttModel.trim()) {
+        this.value.elevenlabsSttModel = parsed.elevenlabsSttModel.trim();
+      }
+      if (typeof parsed.clovaSpeechInvokeUrl === 'string' && parsed.clovaSpeechInvokeUrl.trim()) {
+        try {
+          const validated = validateClovaSpeechInvokeUrl(parsed.clovaSpeechInvokeUrl);
+          if (validated) {
+            this.value.clovaSpeechInvokeUrl = validated;
+            this.persistedClovaSpeechInvokeUrl = validated;
+          }
+        } catch {
+          // ignore invalid persisted URL so env/default wins
+        }
+      }
+      if (typeof parsed.clovaBoostings === 'string' && parsed.clovaBoostings.trim()) {
+        const trimmed = parsed.clovaBoostings.trim();
+        this.value.clovaBoostings = trimmed;
+        this.persistedClovaBoostings = trimmed;
+      }
       if ('showSttTime' in parsed) {
         this.value.showSttTime = parseKeepAliveBool(parsed.showSttTime, this.value.showSttTime);
+      }
+      if ('quietVoiceBoost' in parsed) {
+        this.value.quietVoiceBoost = parseKeepAliveBool(
+          parsed.quietVoiceBoost,
+          this.value.quietVoiceBoost,
+        );
       }
       if ('historyLimit' in parsed) {
         this.value.historyLimit = parseHistoryLimit(parsed.historyLimit, this.value.historyLimit);
@@ -188,6 +271,25 @@ export class SettingsStore {
       if ('groqApiKey' in parsed && typeof parsed.groqApiKey === 'string') {
         this.secrets.groqApiKey = parsed.groqApiKey.trim();
       }
+      if ('elevenlabsApiKey' in parsed && typeof parsed.elevenlabsApiKey === 'string') {
+        this.secrets.elevenlabsApiKey = parsed.elevenlabsApiKey.trim();
+      }
+      // For CLOVA, only a non-empty stored value overrides the env/config value.
+      if (typeof parsed.clovaSpeechSecretKey === 'string' && parsed.clovaSpeechSecretKey.trim()) {
+        const val = parsed.clovaSpeechSecretKey.trim();
+        this.secrets.clovaSpeechSecretKey = val;
+        this.persistedClovaSecrets.clovaSpeechSecretKey = val;
+      }
+      if (typeof parsed.clovaCsrClientId === 'string' && parsed.clovaCsrClientId.trim()) {
+        const val = parsed.clovaCsrClientId.trim();
+        this.secrets.clovaCsrClientId = val;
+        this.persistedClovaSecrets.clovaCsrClientId = val;
+      }
+      if (typeof parsed.clovaCsrClientSecret === 'string' && parsed.clovaCsrClientSecret.trim()) {
+        const val = parsed.clovaCsrClientSecret.trim();
+        this.secrets.clovaCsrClientSecret = val;
+        this.persistedClovaSecrets.clovaCsrClientSecret = val;
+      }
     } catch {
       // keep env/config defaults
     }
@@ -199,14 +301,30 @@ export class SettingsStore {
       hasGeminiApiKey: Boolean(this.secrets.geminiApiKey),
       hasOpenaiApiKey: Boolean(this.secrets.openaiApiKey),
       hasGroqApiKey: Boolean(this.secrets.groqApiKey),
+      hasElevenlabsApiKey: Boolean(this.secrets.elevenlabsApiKey),
+      hasClovaSpeechSecretKey: Boolean(this.secrets.clovaSpeechSecretKey),
+      hasClovaCsrClientId: Boolean(this.secrets.clovaCsrClientId),
+      hasClovaCsrClientSecret: Boolean(this.secrets.clovaCsrClientSecret),
     };
   }
 
-  getSttSecrets(): { geminiApiKey: string; openaiApiKey: string; groqApiKey: string } {
+  getSttSecrets(): {
+    geminiApiKey: string;
+    openaiApiKey: string;
+    groqApiKey: string;
+    elevenlabsApiKey: string;
+    clovaSpeechSecretKey: string;
+    clovaCsrClientId: string;
+    clovaCsrClientSecret: string;
+  } {
     return {
       geminiApiKey: this.secrets.geminiApiKey,
       openaiApiKey: this.secrets.openaiApiKey,
       groqApiKey: this.secrets.groqApiKey,
+      elevenlabsApiKey: this.secrets.elevenlabsApiKey,
+      clovaSpeechSecretKey: this.secrets.clovaSpeechSecretKey,
+      clovaCsrClientId: this.secrets.clovaCsrClientId,
+      clovaCsrClientSecret: this.secrets.clovaCsrClientSecret,
     };
   }
 
@@ -227,6 +345,26 @@ export class SettingsStore {
         throw new SettingsValidationError(err instanceof Error ? err.message : String(err));
       }
       hasValidatedLastUrl = true;
+    }
+
+    let hasValidatedClovaInvokeUrl = false;
+    let validatedClovaInvokeUrl = '';
+    if ('clovaSpeechInvokeUrl' in patch && patch.clovaSpeechInvokeUrl !== undefined) {
+      if (typeof patch.clovaSpeechInvokeUrl !== 'string') {
+        throw new SettingsValidationError('clovaSpeechInvokeUrl must be a string');
+      }
+      try {
+        validatedClovaInvokeUrl = validateClovaSpeechInvokeUrl(patch.clovaSpeechInvokeUrl);
+      } catch (err) {
+        throw new SettingsValidationError(err instanceof Error ? err.message : String(err));
+      }
+      hasValidatedClovaInvokeUrl = true;
+    }
+
+    if ('clovaBoostings' in patch && patch.clovaBoostings !== undefined) {
+      if (typeof patch.clovaBoostings !== 'string') {
+        throw new SettingsValidationError('clovaBoostings must be a string');
+      }
     }
 
     if (patch.promptMode === 'concise' || patch.promptMode === 'detailed') {
@@ -273,8 +411,31 @@ export class SettingsStore {
     if (typeof patch.groqSttModel === 'string' && patch.groqSttModel.trim()) {
       this.value.groqSttModel = patch.groqSttModel.trim();
     }
+    if (typeof patch.elevenlabsSttModel === 'string' && patch.elevenlabsSttModel.trim()) {
+      this.value.elevenlabsSttModel = patch.elevenlabsSttModel.trim();
+    }
+    if (hasValidatedClovaInvokeUrl) {
+      if (validatedClovaInvokeUrl === '') {
+        this.value.clovaSpeechInvokeUrl = DEFAULT_CLOVA_SPEECH_INVOKE_URL;
+        this.persistedClovaSpeechInvokeUrl = undefined;
+      } else {
+        this.value.clovaSpeechInvokeUrl = validatedClovaInvokeUrl;
+        this.persistedClovaSpeechInvokeUrl = validatedClovaInvokeUrl;
+      }
+    }
+    if ('clovaBoostings' in patch && typeof patch.clovaBoostings === 'string') {
+      const trimmed = patch.clovaBoostings.trim();
+      this.value.clovaBoostings = trimmed;
+      this.persistedClovaBoostings = trimmed ? trimmed : undefined;
+    }
     if ('showSttTime' in patch) {
       this.value.showSttTime = parseKeepAliveBool(patch.showSttTime, this.value.showSttTime);
+    }
+    if ('quietVoiceBoost' in patch) {
+      this.value.quietVoiceBoost = parseKeepAliveBool(
+        patch.quietVoiceBoost,
+        this.value.quietVoiceBoost,
+      );
     }
     if ('historyLimit' in patch) {
       this.value.historyLimit = parseHistoryLimit(patch.historyLimit, this.value.historyLimit);
@@ -308,7 +469,56 @@ export class SettingsStore {
       secretsChanged = true;
     }
 
-    fs.writeFileSync(this.filePath, `${JSON.stringify(this.value, null, 2)}\n`, 'utf8');
+    if (patch.clearElevenlabsApiKey === true) {
+      this.secrets.elevenlabsApiKey = '';
+      secretsChanged = true;
+    } else if (typeof patch.elevenlabsApiKey === 'string') {
+      const trimmed = patch.elevenlabsApiKey.trim();
+      this.secrets.elevenlabsApiKey = trimmed;
+      secretsChanged = true;
+    }
+
+    if (patch.clearClovaSpeechSecretKey === true) {
+      this.secrets.clovaSpeechSecretKey = '';
+      this.persistedClovaSecrets.clovaSpeechSecretKey = '';
+      secretsChanged = true;
+    } else if (typeof patch.clovaSpeechSecretKey === 'string') {
+      const trimmed = patch.clovaSpeechSecretKey.trim();
+      this.secrets.clovaSpeechSecretKey = trimmed;
+      this.persistedClovaSecrets.clovaSpeechSecretKey = trimmed;
+      secretsChanged = true;
+    }
+
+    if (patch.clearClovaCsrClientId === true) {
+      this.secrets.clovaCsrClientId = '';
+      this.persistedClovaSecrets.clovaCsrClientId = '';
+      secretsChanged = true;
+    } else if (typeof patch.clovaCsrClientId === 'string') {
+      const trimmed = patch.clovaCsrClientId.trim();
+      this.secrets.clovaCsrClientId = trimmed;
+      this.persistedClovaSecrets.clovaCsrClientId = trimmed;
+      secretsChanged = true;
+    }
+
+    if (patch.clearClovaCsrClientSecret === true) {
+      this.secrets.clovaCsrClientSecret = '';
+      this.persistedClovaSecrets.clovaCsrClientSecret = '';
+      secretsChanged = true;
+    } else if (typeof patch.clovaCsrClientSecret === 'string') {
+      const trimmed = patch.clovaCsrClientSecret.trim();
+      this.secrets.clovaCsrClientSecret = trimmed;
+      this.persistedClovaSecrets.clovaCsrClientSecret = trimmed;
+      secretsChanged = true;
+    }
+
+    const persistedSettings: Record<string, unknown> = { ...this.value };
+    if (this.persistedClovaSpeechInvokeUrl === undefined) {
+      delete persistedSettings.clovaSpeechInvokeUrl;
+    }
+    if (this.persistedClovaBoostings === undefined) {
+      delete persistedSettings.clovaBoostings;
+    }
+    fs.writeFileSync(this.filePath, `${JSON.stringify(persistedSettings, null, 2)}\n`, 'utf8');
     if (secretsChanged) {
       let existingObj: Record<string, unknown> = {};
       if (fs.existsSync(this.secretsFilePath)) {
@@ -326,7 +536,23 @@ export class SettingsStore {
         geminiApiKey: this.secrets.geminiApiKey,
         openaiApiKey: this.secrets.openaiApiKey,
         groqApiKey: this.secrets.groqApiKey,
+        elevenlabsApiKey: this.secrets.elevenlabsApiKey,
       };
+      if (this.persistedClovaSecrets.clovaSpeechSecretKey) {
+        mergedSecrets.clovaSpeechSecretKey = this.persistedClovaSecrets.clovaSpeechSecretKey;
+      } else {
+        delete mergedSecrets.clovaSpeechSecretKey;
+      }
+      if (this.persistedClovaSecrets.clovaCsrClientId) {
+        mergedSecrets.clovaCsrClientId = this.persistedClovaSecrets.clovaCsrClientId;
+      } else {
+        delete mergedSecrets.clovaCsrClientId;
+      }
+      if (this.persistedClovaSecrets.clovaCsrClientSecret) {
+        mergedSecrets.clovaCsrClientSecret = this.persistedClovaSecrets.clovaCsrClientSecret;
+      } else {
+        delete mergedSecrets.clovaCsrClientSecret;
+      }
       fs.writeFileSync(this.secretsFilePath, `${JSON.stringify(mergedSecrets, null, 2)}\n`, {
         encoding: 'utf8',
         mode: 0o600,
