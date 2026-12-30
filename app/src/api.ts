@@ -1,6 +1,7 @@
 import { t } from './i18n/index.js';
 import { quietVoiceSttParam } from './shared.js';
 import type {
+  AudioUploadFormat,
   CustomProfileSavePayload,
   ElementPickTarget,
   PickedElementResult,
@@ -486,7 +487,7 @@ export class BridgeApiClient {
   }
 
   voicePrompt(
-    wav: ArrayBuffer,
+    audio: ArrayBuffer,
     opts: {
       lang?: string;
       mode?: string;
@@ -495,6 +496,10 @@ export class BridgeApiClient {
       quietVoiceBoost?: boolean;
       quietVoiceStt?: string;
       confirm?: boolean;
+      spk?: string;
+      contentType?: string;
+      audioFormat?: AudioUploadFormat;
+      audioFallback?: boolean;
     } = {},
   ): Promise<PromptResult> {
     const qs = new URLSearchParams();
@@ -508,11 +513,34 @@ export class BridgeApiClient {
     if (opts.profile) qs.set('profile', opts.profile);
     if (opts.sessionId) qs.set('sessionId', opts.sessionId);
     if (opts.confirm) qs.set('confirm', '1');
+    if (opts.spk && opts.spk.trim()) qs.set('spk', opts.spk.trim());
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const headers: Record<string, string> = {
+      'Content-Type': opts.contentType || 'audio/wav',
+    };
+    if (opts.audioFormat) {
+      headers['X-Evwt-Audio-Format'] = opts.audioFormat;
+    }
+    if (opts.audioFallback !== undefined) {
+      headers['X-Evwt-Audio-Fallback'] = opts.audioFallback ? '1' : '0';
+    }
     return this.request(`/api/voice-prompt${suffix}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'audio/wav' },
-      body: wav,
+      headers,
+      body: audio,
+    });
+  }
+
+  clientLog(payload: {
+    tag?: string;
+    spk?: string;
+    reason?: string;
+    message?: string;
+  }): Promise<{ ok: boolean }> {
+    return this.request('/api/client-log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     });
   }
 

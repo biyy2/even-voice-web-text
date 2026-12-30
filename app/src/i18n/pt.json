@@ -290,6 +290,7 @@
   "hud.header.whisper.on": "Sussurro: on",
   "hud.header.whisper.off": "Sussurro: off",
   "settings.confirmBeforeSend.label": "Confirmar antes de enviar",
+  "settings.confirmAutoSeconds.label": "Atraso de envio auto (seg)",
   "hud.confirm.header": "Enviar? | Toque:OK | 2x:Canc.",
   "hud.confirm.yes": "Sim",
   "hud.confirm.no": "Não",
@@ -303,5 +304,8 @@
   "history.restored": "Item restaurado",
   "history.restoreFailed": "Falha ao restaurar: {message}",
   "history.deleteConfirmTitle": "Excluir permanentemente",
-  "history.deleteConfirmPrompt": "Excluir este item permanentemente? Esta ação não pode ser desfeita."
+  "history.deleteConfirmPrompt": "Excluir este item permanentemente? Esta ação não pode ser desfeita.",
+  "settings.audioUploadFormat.label": "Formato de envio de áudio",
+  "settings.audioUploadFormat.auto": "Auto (Opus, padrão)",
+  "settings.audioUploadFormat.wav": "WAV (sem compressão)"
 }

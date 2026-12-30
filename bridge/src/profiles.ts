@@ -14,6 +14,7 @@ export interface SiteProfile {
   newChat?: string | null;
   startUrl?: string | null;
   response: string[];
+  progressSelectors?: string[];
   streamingIndicator: string[];
   ignore: string[];
   progressPatterns: string[];
@@ -39,6 +40,7 @@ const DEFAULT_GENERIC: SiteProfile = {
   newChat: null,
   startUrl: null,
   response: ['[aria-live="polite"]', 'main article', '[role="log"]', 'main'],
+  progressSelectors: [],
   streamingIndicator: ['button[aria-label*="Stop" i]', '[aria-busy="true"]'],
   ignore: ['button', 'nav', 'header', 'footer', 'svg', 'script', 'style'],
   progressPatterns: [],
@@ -86,6 +88,7 @@ function normalizeProfile(raw: Record<string, unknown>, isCustom: boolean): Site
     newChat: typeof raw.newChat === 'string' && raw.newChat.trim() ? raw.newChat.trim() : null,
     startUrl: normalizeStartUrl(raw.startUrl),
     response: asStringArray(raw.response, DEFAULT_GENERIC.response),
+    progressSelectors: asStringArray(raw.progressSelectors, []),
     streamingIndicator: asStringArray(raw.streamingIndicator, DEFAULT_GENERIC.streamingIndicator),
     ignore: asStringArray(raw.ignore, DEFAULT_GENERIC.ignore),
     progressPatterns: asStringArray(raw.progressPatterns, []),
@@ -112,6 +115,7 @@ export interface SaveCustomProfileInput {
   name?: string;
   displayName?: string;
   response?: unknown;
+  progressSelectors?: unknown;
   input?: unknown;
   frame?: string | null;
   shadow?: boolean;
@@ -373,6 +377,14 @@ export function saveCustomProfile(
 
   const validatedResponse =
     input.response !== undefined ? validateSelectorList(input.response, 'response') : undefined;
+  let validatedProgressSelectors: string[] | undefined;
+  if (input.progressSelectors !== undefined) {
+    if (Array.isArray(input.progressSelectors) && input.progressSelectors.length === 0) {
+      validatedProgressSelectors = [];
+    } else {
+      validatedProgressSelectors = validateSelectorList(input.progressSelectors, 'progressSelectors');
+    }
+  }
   const validatedInput =
     input.input !== undefined ? validateSelectorList(input.input, 'input') : undefined;
 
@@ -512,6 +524,11 @@ export function saveCustomProfile(
       (existingCustom && Array.isArray(existingCustom.response)
         ? asStringArray(existingCustom.response, base.response)
         : [...base.response]),
+    progressSelectors:
+      validatedProgressSelectors ??
+      (existingCustom && Array.isArray(existingCustom.progressSelectors)
+        ? asStringArray(existingCustom.progressSelectors, base.progressSelectors ?? [])
+        : [...(base.progressSelectors ?? [])]),
     streamingIndicator:
       existingCustom && Array.isArray(existingCustom.streamingIndicator)
         ? asStringArray(existingCustom.streamingIndicator, base.streamingIndicator)

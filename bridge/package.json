@@ -8,9 +8,10 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/src/index.js",
-    "test": "tsc -p tsconfig.json && node --test dist/test/unit.test.js dist/test/quiet-voice.test.js dist/test/whisper-stt-override.test.js dist/test/voice-confirm.test.js dist/test/history-hide.test.js dist/test/stt-providers.test.js dist/test/elevenlabs-stt.test.js dist/test/clova-stt.test.js dist/test/custom-profiles.test.js dist/test/claude-dom-hook.test.js dist/test/completion-detection.test.js dist/test/cdp-reconnect.test.js dist/test/prompt-pipeline-and-newchat.test.js dist/test/followup2.test.js dist/test/followup3.test.js dist/test/followup4.test.js dist/test/integration.test.js"
+    "test": "tsc -p tsconfig.json && node --test dist/test/unit.test.js dist/test/quiet-voice.test.js dist/test/whisper-stt-override.test.js dist/test/speaker-log.test.js dist/test/bridge-logging-and-session.test.js dist/test/voice-confirm.test.js dist/test/history-hide.test.js dist/test/stt-providers.test.js dist/test/elevenlabs-stt.test.js dist/test/clova-stt.test.js dist/test/custom-profiles.test.js dist/test/claude-dom-hook.test.js dist/test/completion-detection.test.js dist/test/cdp-reconnect.test.js dist/test/prompt-pipeline-and-newchat.test.js dist/test/followup2.test.js dist/test/followup3.test.js dist/test/followup4.test.js dist/test/v029-features.test.js dist/test/v0210-progress.test.js dist/test/chrome-memory.test.js dist/test/integration.test.js"
   },
   "dependencies": {
+    "ogg-opus-decoder": "^1.7.5",
     "patchright": "^1.66.1",
     "qrcode": "^1.5.4"
   },

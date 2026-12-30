@@ -19,6 +19,7 @@ import {
   type PromptResult,
   type SessionSummary,
 } from './api.js';
+import { canEncodeOpusSync, prepareVoiceUploadAudio, type AudioUploadFormat, type PreparedVoiceAudio } from './audio-opus.js';
 import { t } from './i18n/index.js';
 import {
   applyHistoryScopeFilter,
@@ -26,36 +27,45 @@ import {
   buildHudSiteItems,
   buildHudWaitingScreen,
   collapseHudHistoryToList,
-  concatPcmChunks,
   createHudConfirmState,
   createHudHistoryState,
   createHudMenuState,
   createHudSiteState,
+  createSpeakerDiagnostics,
+  DEFAULT_AUDIO_UPLOAD_FORMAT,
+  DEFAULT_CONFIRM_AUTO_SECONDS,
   DEFAULT_HISTORY_LIMIT,
   encodePcm16ToWav,
   expandHudHistorySelection,
   extractHudGestureEventType,
   filterVisibleHudHistoryItems,
   formatHudHeader,
+  formatSpeakerDiagParam,
+  formatVoiceTimingMessage,
   getCurrentHudHistoryScreen,
   getHudMenuItems,
   getHudOsMenuItems,
   HUD_MENU_IDS,
+  isEmptySpeechMessage,
   MAX_HISTORY_LIMIT,
   moveHudConfirmSelection,
   moveHudHistorySelection,
   moveHudMenuSelection,
   moveHudSiteSelection,
+  normalizeConfirmAutoSeconds,
   normalizeHistoryScope,
   normalizePcmChunk,
+  recordSpeakerAudioFrame,
   refreshHudHistoryState,
   renderHudConfirmPrompt,
   renderHudMenu,
   renderHudSiteList,
   resolveBridgeErrorMessage,
   resolveHistoryRequestOpts,
+  selectSpeakerFilteredPcm,
   stepHudHistoryDetailPage,
   truncateForHud,
+  type BufferedSpeakerFrame,
   type HistoryScope,
   type HudConfirmViewState,
   type HudHeaderState,
@@ -63,6 +73,8 @@ import {
   type HudMenuOptions,
   type HudMenuViewState,
   type HudSiteViewState,
+  type SpeakerDiagnostics,
+  type VoiceTimingMetrics,
 } from './shared.js';
 
 const CONTAINER_ID = 1;
@@ -76,9 +88,11 @@ export interface HudCallbacks {
   isConnected(): boolean;
   getPromptMode(): 'concise' | 'detailed';
   getWhisperLang(): string;
+  getAudioUploadFormat?(): AudioUploadFormat;
   getQuietVoiceBoost?(): boolean;
   getQuietVoiceStt?(): string;
   getConfirmBeforeSend?(): boolean;
+  getConfirmAutoSeconds?(): number;
   getHistoryLimit?(): number;
   getHistoryScope?(): HistoryScope;
   getShowSttTime?(): boolean;
@@ -94,9 +108,11 @@ export interface HudCallbacks {
     pending: { transcript: string } | null,
     reason?: 'confirmed' | 'discarded' | 'cleared',
   ): void;
+  onPendingConfirmationCountdown?(countdownSec: number | null): void;
   onConfirmedReply?(res: PromptResult): void;
   onSttTiming?(durationMs: number, provider: string): void;
   onStatusChange?(text: string): void;
+  onVoiceOutcome?(outcome: { kind: 'empty_speech' | 'error'; message: string }): void;
   onStreamingText?(text: string, question: string): void;
   onHistoryRefresh?(): Promise<HistoryItem[]>;
 }
@@ -160,6 +176,9 @@ export class G2HudController {
   private mode: HudMode = 'idle';
   private menuView: HudMenuViewState = createHudMenuState();
   private confirmView: HudConfirmViewState | null = null;
+  private confirmResolved = true;
+  private confirmCountdownTimer: unknown = null;
+  private confirmCountdownToken = 0;
   private historyView: HudHistoryViewState | null = null;
   private siteView: HudSiteViewState | null = null;
   private historyOpenedFromMenu = false;
@@ -174,7 +193,22 @@ export class G2HudController {
   private lastSources: number | null = null;
   private lastSttDurationMs: number | null = null;
   private pageIndex = 0;
-  private pcmChunks: Uint8Array[] = [];
+  private recordedFrames: BufferedSpeakerFrame[] = [];
+  private speakerDiag: SpeakerDiagnostics = createSpeakerDiagnostics();
+  private recordStartedAt: number | null = null;
+  private voicePromptInFlight = false;
+  private lastVoicePromptFinishedAt = -Infinity;
+  private pendingConfirmTiming: {
+    recMs: number;
+    stopToUploadMs: number;
+    encodeMs: number;
+    uploadMs: number;
+    respToDisplayMs: number;
+    confirmShownAt: number;
+    fmt: 'opus' | 'wav';
+    bytes: number;
+    pcm: number;
+  } | null = null;
   private maxTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private disposed = false;
   private readonly maxRecordMs: number;
@@ -539,21 +573,108 @@ export class G2HudController {
     this.unsubscribe = null;
   }
 
+  private sendTimingLog(metrics: VoiceTimingMetrics): void {
+    try {
+      if (!this.api.hasConfig() || typeof this.api.clientLog !== 'function') return;
+      void this.api
+        .clientLog({
+          tag: 'timing',
+          message: formatVoiceTimingMessage(metrics),
+        })
+        .catch(() => {});
+    } catch {
+      // Fire-and-forget; never break voice flow.
+    }
+  }
+
+  private flushPendingConfirmTiming(): void {
+    const pending = this.pendingConfirmTiming;
+    if (!pending) return;
+    this.pendingConfirmTiming = null;
+    const confirmWaitMs = Math.max(0, this.timers.now() - pending.confirmShownAt);
+    this.sendTimingLog({
+      recMs: pending.recMs,
+      stopToUploadMs: pending.stopToUploadMs,
+      encodeMs: pending.encodeMs,
+      uploadMs: pending.uploadMs,
+      respToDisplayMs: pending.respToDisplayMs,
+      confirmWaitMs,
+      fmt: pending.fmt,
+      bytes: pending.bytes,
+      pcm: pending.pcm,
+    });
+  }
+
+  private stopConfirmCountdown(notifyWebView = false): void {
+    if (this.confirmCountdownTimer !== null) {
+      this.timers.clearInterval(this.confirmCountdownTimer);
+      this.confirmCountdownTimer = null;
+    }
+    this.confirmCountdownToken += 1;
+    if (this.confirmView && this.confirmView.countdownSec !== undefined && this.confirmView.countdownSec !== null) {
+      this.confirmView = { ...this.confirmView, countdownSec: null };
+    }
+    if (notifyWebView) {
+      this.callbacks.onPendingConfirmationCountdown?.(null);
+    }
+  }
+
+  private async tickConfirmCountdown(token: number): Promise<void> {
+    if (
+      this.disposed ||
+      this.confirmResolved ||
+      token !== this.confirmCountdownToken ||
+      this.mode !== 'confirm_prompt' ||
+      !this.confirmView ||
+      typeof this.confirmView.countdownSec !== 'number'
+    ) {
+      if (token === this.confirmCountdownToken) {
+        this.stopConfirmCountdown(false);
+      }
+      return;
+    }
+    const nextSec = this.confirmView.countdownSec - 1;
+    if (nextSec <= 0) {
+      this.stopConfirmCountdown(false);
+      await this.confirmPendingPrompt();
+      return;
+    }
+    this.confirmView = { ...this.confirmView, countdownSec: nextSec };
+    this.callbacks.onPendingConfirmationCountdown?.(nextSec);
+    const rendered = renderHudConfirmPrompt(this.confirmView);
+    await this.enqueueShow(
+      rendered,
+      () =>
+        !this.disposed &&
+        !this.confirmResolved &&
+        token === this.confirmCountdownToken &&
+        this.mode === 'confirm_prompt' &&
+        this.confirmView !== null,
+    );
+  }
+
   hasPendingConfirmation(): boolean {
-    return this.mode === 'confirm_prompt' && this.confirmView !== null;
+    return !this.confirmResolved && this.mode === 'confirm_prompt' && this.confirmView !== null;
   }
 
   clearPendingConfirmation(reason: 'confirmed' | 'discarded' | 'cleared' = 'cleared'): void {
+    this.confirmResolved = true;
+    this.stopConfirmCountdown(false);
+    this.flushPendingConfirmTiming();
     if (this.confirmView !== null) {
       this.confirmView = null;
+      this.callbacks.onPendingConfirmationCountdown?.(null);
       this.callbacks.onPendingConfirmationChange?.(null, reason);
     }
   }
 
   async confirmPendingPrompt(): Promise<boolean> {
-    if (this.mode !== 'confirm_prompt' || !this.confirmView) return false;
+    if (this.confirmResolved || this.mode !== 'confirm_prompt' || !this.confirmView) return false;
     const transcript = this.confirmView.transcript;
-    // Synchronously transition out of confirm_prompt before any await so duplicate clicks are ignored.
+    // Synchronously transition out of confirm_prompt before any await so duplicate clicks/timers are ignored.
+    this.confirmResolved = true;
+    this.stopConfirmCountdown(true);
+    this.flushPendingConfirmTiming();
     this.confirmView = null;
     this.mode = 'busy';
     this.pendingQuestion = transcript;
@@ -605,7 +726,10 @@ export class G2HudController {
   }
 
   async discardPendingPrompt(): Promise<boolean> {
-    if (this.mode !== 'confirm_prompt' || !this.confirmView) return false;
+    if (this.confirmResolved || this.mode !== 'confirm_prompt' || !this.confirmView) return false;
+    this.confirmResolved = true;
+    this.stopConfirmCountdown(true);
+    this.flushPendingConfirmTiming();
     this.confirmView = null;
     this.callbacks.onPendingConfirmationChange?.(null, 'discarded');
     await this.showIdle();
@@ -1037,13 +1161,19 @@ export class G2HudController {
         await this.discardPendingPrompt();
         return;
       }
-      if (phase === 'auth_required' || phase === 'transcribing' || phase === 'sending') {
+      if (phase === 'auth_required' || phase === 'transcribing' || phase === 'sending' || phase === 'error') {
         this.clearPendingConfirmation('cleared');
       } else {
         return;
       }
     }
     if (phase === 'transcribing') {
+      if (this.voicePromptInFlight) {
+        return;
+      }
+      if (this.timers.now() - this.lastVoicePromptFinishedAt < 2000) {
+        return;
+      }
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
       this.cancelHideNoticeTimer();
@@ -1125,29 +1255,36 @@ export class G2HudController {
       await this.showText(`${this.headerLine('idle')}\n${t('hud.error.generic', { message: displayMessage })}`);
       return;
     }
-    if (phase === 'idle' && message === 'No speech detected' && this.mode === 'busy') {
-      this.stopWaitingIndicator();
-      this.stopStreamingProgress();
-      this.cancelHideNoticeTimer();
-      this.historyHideOpToken += 1;
-      this.historyView = null;
-      this.siteView = null;
-      this.pendingQuestion = '';
-      this.mode = 'idle';
-      await this.showText(`${this.headerLine('idle')}\n${t('reply.detail.noSpeechDetected')}`);
+    if (phase === 'idle' && this.mode === 'busy') {
+      if (isEmptySpeechMessage(message, code)) {
+        this.stopWaitingIndicator();
+        this.stopStreamingProgress();
+        this.cancelHideNoticeTimer();
+        this.historyHideOpToken += 1;
+        this.historyView = null;
+        this.siteView = null;
+        this.pendingQuestion = '';
+        const noSpeech = t('reply.detail.noSpeechDetected');
+        this.mode = 'idle';
+        await this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${noSpeech}`);
+        this.callbacks.onStatusChange?.(noSpeech);
+        this.callbacks.onVoiceOutcome?.({ kind: 'empty_speech', message: noSpeech });
+        return;
+      }
+      if (message === 'Awaiting confirmation' && this.voicePromptInFlight) {
+        return;
+      }
+      await this.showIdle();
       return;
     }
     if (phase === 'idle' && this.mode === 'auth') {
       await this.showIdle();
       return;
     }
-    if (phase === 'idle' && this.mode === 'busy') {
-      this.stopWaitingIndicator();
-      this.stopStreamingProgress();
-    }
   }
 
   private clearTimers(): void {
+    this.stopConfirmCountdown(false);
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
     this.cancelHideNoticeTimer();
@@ -1165,7 +1302,10 @@ export class G2HudController {
     this.clearPendingConfirmation('cleared');
     this.stopWaitingIndicator();
     this.stopStreamingProgress();
-    this.pcmChunks = [];
+    this.recordedFrames = [];
+    this.speakerDiag = createSpeakerDiagnostics();
+    this.recordStartedAt = null;
+    this.lastVoicePromptFinishedAt = -Infinity;
     this.pendingQuestion = '';
     this.lastSttDurationMs = null;
     this.mode = 'recording';
@@ -1175,6 +1315,7 @@ export class G2HudController {
       await this.showText(`${this.headerLine('idle')}\n${t('hud.error.micOpenFailed')}`);
       return;
     }
+    this.recordStartedAt = this.timers.now();
     await this.showText(this.headerLine('recording'));
     this.callbacks.onStatusChange?.(t('reply.detail.recording'));
 
@@ -1190,13 +1331,29 @@ export class G2HudController {
 
   private async stopRecordingAndSend(): Promise<void> {
     if (this.mode !== 'recording') return;
+    const recordStopAt = this.timers.now();
+    const recMs = this.recordStartedAt !== null ? Math.max(0, recordStopAt - this.recordStartedAt) : 0;
+    this.recordStartedAt = null;
     this.clearTimers();
     this.mode = 'busy';
     await this.bridge.audioControl(false).catch(() => {});
 
-    const pcm = concatPcmChunks(this.pcmChunks);
-    this.pcmChunks = [];
+    const frames = this.recordedFrames;
+    this.recordedFrames = [];
+    const diag = this.speakerDiag;
+    this.speakerDiag = createSpeakerDiagnostics();
+    const { mode: speakerMode, pcm } = selectSpeakerFilteredPcm(frames, diag);
+    const speakerSummary = formatSpeakerDiagParam(diag, speakerMode);
     if (pcm.byteLength < 3200) {
+      if (this.api.hasConfig() && typeof this.api.clientLog === 'function') {
+        void this.api
+          .clientLog({
+            tag: 'speaker',
+            spk: speakerSummary,
+            reason: 'short_audio',
+          })
+          .catch(() => {});
+      }
       if (this.pages.length > 0) {
         this.mode = 'answer';
         await this.showText(this.pages[this.pageIndex] ?? this.pages[0]);
@@ -1209,21 +1366,60 @@ export class G2HudController {
     this.busyHeaderState = 'transcribing';
     await this.showText(this.headerLine('transcribing'));
     this.callbacks.onStatusChange?.(t('reply.detail.transcribing'));
+    let uploadStartAt: number | null = null;
+    let stopToUploadMs = 0;
+    let encodeMs = 0;
+    let uploadFmt: 'opus' | 'wav' = 'wav';
+    let uploadBytes = 0;
+    const pcmBytes = pcm.byteLength;
+    this.voicePromptInFlight = true;
     try {
-      const wav = encodePcm16ToWav(pcm, 16000, 1);
+      const requestedFormat = this.callbacks.getAudioUploadFormat?.() ?? DEFAULT_AUDIO_UPLOAD_FORMAT;
+      let prepared: PreparedVoiceAudio;
+      if (requestedFormat === 'auto' && canEncodeOpusSync()) {
+        prepared = await prepareVoiceUploadAudio(pcm, requestedFormat, {
+          sampleRate: 16000,
+          channels: 1,
+          now: () => this.timers.now(),
+        });
+      } else {
+        const encodeStartAt = this.timers.now();
+        const wav = encodePcm16ToWav(pcm, 16000, 1);
+        prepared = {
+          body: wav,
+          contentType: 'audio/wav',
+          format: 'wav',
+          requestedFormat,
+          fallback: requestedFormat === 'auto',
+          encodeMs: Math.max(0, this.timers.now() - encodeStartAt),
+          uploadedBytes: wav.byteLength,
+          pcmBytes: pcm.byteLength,
+        };
+      }
+      encodeMs = prepared.encodeMs;
+      uploadFmt = prepared.format;
+      uploadBytes = prepared.uploadedBytes;
       const sessionId = this.callbacks.getActiveSessionId?.() ?? undefined;
       const confirmBeforeSend = this.callbacks.getConfirmBeforeSend?.() ?? false;
       if (!confirmBeforeSend) {
         this.startStreamingPollerIfNeeded();
       }
-      const res = await this.api.voicePrompt(wav, {
+      uploadStartAt = this.timers.now();
+      stopToUploadMs = Math.max(0, uploadStartAt - recordStopAt);
+      const res = await this.api.voicePrompt(prepared.body, {
         lang: this.callbacks.getWhisperLang(),
         quietVoiceBoost: this.callbacks.getQuietVoiceBoost?.() ?? false,
         quietVoiceStt: this.callbacks.getQuietVoiceStt?.(),
         mode: this.callbacks.getPromptMode(),
         sessionId,
+        spk: speakerSummary,
+        contentType: prepared.contentType,
+        audioFormat: prepared.requestedFormat,
+        audioFallback: prepared.fallback,
         ...(confirmBeforeSend ? { confirm: true } : {}),
       });
+      const respAt = this.timers.now();
+      const uploadMs = Math.max(0, respAt - uploadStartAt);
       if (typeof res.sttDurationMs === 'number' && Number.isFinite(res.sttDurationMs) && res.sttDurationMs >= 0) {
         this.lastSttDurationMs = res.sttDurationMs;
         this.callbacks.onSttTiming?.(res.sttDurationMs, res.sttProvider ?? 'local');
@@ -1237,15 +1433,46 @@ export class G2HudController {
           res.transcript.trim().length > 0
         ) {
           const transcript = res.transcript.trim();
+          const autoSec = normalizeConfirmAutoSeconds(
+            this.callbacks.getConfirmAutoSeconds
+              ? this.callbacks.getConfirmAutoSeconds()
+              : DEFAULT_CONFIRM_AUTO_SECONDS,
+          );
+          const initialCountdown = autoSec > 0 ? autoSec : null;
           this.pendingQuestion = '';
+          this.confirmResolved = false;
           this.confirmView = createHudConfirmState(transcript, {
+            countdownSec: initialCountdown,
             sttDurationMs: res.sttDurationMs ?? null,
             sttProvider: res.sttProvider ?? null,
           });
           this.mode = 'confirm_prompt';
           await this.showTextSyncingOsMenu(renderHudConfirmPrompt(this.confirmView));
+          const displayDoneAt = this.timers.now();
+          this.pendingConfirmTiming = {
+            recMs,
+            stopToUploadMs,
+            encodeMs,
+            uploadMs,
+            respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+            confirmShownAt: displayDoneAt,
+            fmt: uploadFmt,
+            bytes: uploadBytes,
+            pcm: pcmBytes,
+          };
+          if (this.disposed || this.confirmResolved || this.mode !== 'confirm_prompt' || !this.confirmView) {
+            this.flushPendingConfirmTiming();
+            return;
+          }
           this.callbacks.onPendingConfirmationChange?.({ transcript });
+          this.callbacks.onPendingConfirmationCountdown?.(initialCountdown);
           this.callbacks.onStatusChange?.(t('confirm.webTitle'));
+          if (initialCountdown !== null) {
+            const token = ++this.confirmCountdownToken;
+            this.confirmCountdownTimer = this.timers.setInterval(() => {
+              void this.tickConfirmCountdown(token);
+            }, 1000);
+          }
           return;
         }
         // Fail safely: do not send anything extra if the bridge did not return a pending-confirmation transcript.
@@ -1253,6 +1480,17 @@ export class G2HudController {
           this.lastAuthMessage = '';
           this.mode = 'auth';
           await this.showText(`${this.headerLine('idle')}\n${t('hud.auth.requiredOnPhone')}`);
+          const displayDoneAt = this.timers.now();
+          this.sendTimingLog({
+            recMs,
+            stopToUploadMs,
+            encodeMs,
+            uploadMs,
+            respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+            fmt: uploadFmt,
+            bytes: uploadBytes,
+            pcm: pcmBytes,
+          });
           return;
         }
         if (Array.isArray(res.pages) && res.pages.length > 0) {
@@ -1261,9 +1499,51 @@ export class G2HudController {
             answer: res.answer,
             sources: res.sources,
           });
+          const displayDoneAt = this.timers.now();
+          this.sendTimingLog({
+            recMs,
+            stopToUploadMs,
+            encodeMs,
+            uploadMs,
+            respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+            fmt: uploadFmt,
+            bytes: uploadBytes,
+            pcm: pcmBytes,
+          });
+          return;
+        }
+        if (!res.transcript?.trim()) {
+          const noSpeech = t('reply.detail.noSpeechDetected');
+          this.pendingQuestion = '';
+          this.mode = 'idle';
+          await this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${noSpeech}`);
+          const displayDoneAt = this.timers.now();
+          this.sendTimingLog({
+            recMs,
+            stopToUploadMs,
+            encodeMs,
+            uploadMs,
+            respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+            fmt: uploadFmt,
+            bytes: uploadBytes,
+            pcm: pcmBytes,
+          });
+          this.callbacks.onStatusChange?.(noSpeech);
+          this.callbacks.onVoiceOutcome?.({ kind: 'empty_speech', message: noSpeech });
           return;
         }
         await this.showIdle();
+        const displayDoneAt = this.timers.now();
+        this.sendTimingLog({
+          recMs,
+          stopToUploadMs,
+          encodeMs,
+          uploadMs,
+          respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+          fmt: uploadFmt,
+          bytes: uploadBytes,
+          pcm: pcmBytes,
+        });
         return;
       }
       if (res.authRequired) {
@@ -1272,6 +1552,43 @@ export class G2HudController {
         this.lastAuthMessage = '';
         this.mode = 'auth';
         await this.showText(`${this.headerLine('idle')}\n${t('hud.auth.requiredOnPhone')}`);
+        const displayDoneAt = this.timers.now();
+        this.sendTimingLog({
+          recMs,
+          stopToUploadMs,
+          encodeMs,
+          uploadMs,
+          respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+          fmt: uploadFmt,
+          bytes: uploadBytes,
+          pcm: pcmBytes,
+        });
+        return;
+      }
+      if (
+        !res.transcript?.trim() &&
+        !res.answer?.trim() &&
+        (!Array.isArray(res.pages) || res.pages.length === 0)
+      ) {
+        this.stopWaitingIndicator();
+        this.stopStreamingProgress();
+        this.pendingQuestion = '';
+        const noSpeech = t('reply.detail.noSpeechDetected');
+        this.mode = 'idle';
+        await this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${noSpeech}`);
+        const displayDoneAt = this.timers.now();
+        this.sendTimingLog({
+          recMs,
+          stopToUploadMs,
+          encodeMs,
+          uploadMs,
+          respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+          fmt: uploadFmt,
+          bytes: uploadBytes,
+          pcm: pcmBytes,
+        });
+        this.callbacks.onStatusChange?.(noSpeech);
+        this.callbacks.onVoiceOutcome?.({ kind: 'empty_speech', message: noSpeech });
         return;
       }
       await this.showAnswerPages(res.pages, {
@@ -1279,32 +1596,88 @@ export class G2HudController {
         answer: res.answer,
         sources: res.sources,
       });
+      const displayDoneAt = this.timers.now();
+      this.sendTimingLog({
+        recMs,
+        stopToUploadMs,
+        encodeMs,
+        uploadMs,
+        respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+        fmt: uploadFmt,
+        bytes: uploadBytes,
+        pcm: pcmBytes,
+      });
       const readyText =
         res.pages.length === 1
           ? t('reply.detail.replyReadyOne', { count: res.pages.length })
           : t('reply.detail.replyReadyOther', { count: res.pages.length });
       this.callbacks.onStatusChange?.(readyText);
     } catch (err) {
+      const respAt = this.timers.now();
+      const uploadMs = uploadStartAt !== null ? Math.max(0, respAt - uploadStartAt) : 0;
       this.stopWaitingIndicator();
       this.stopStreamingProgress();
       this.pendingQuestion = '';
-      if (err instanceof BridgeApiError && (err.emptySpeech || err.code === 'empty_speech')) {
-        if (typeof err.sttDurationMs === 'number' && Number.isFinite(err.sttDurationMs) && err.sttDurationMs >= 0) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (
+        (err instanceof BridgeApiError && (err.emptySpeech || err.code === 'empty_speech')) ||
+        isEmptySpeechMessage(rawMsg)
+      ) {
+        if (
+          err instanceof BridgeApiError &&
+          typeof err.sttDurationMs === 'number' &&
+          Number.isFinite(err.sttDurationMs) &&
+          err.sttDurationMs >= 0
+        ) {
           this.lastSttDurationMs = err.sttDurationMs;
           this.callbacks.onSttTiming?.(err.sttDurationMs, err.sttProvider ?? 'local');
         }
         const noSpeech = t('reply.detail.noSpeechDetected');
         this.mode = 'idle';
-        await this.showText(`${this.headerLine('idle')}\n${noSpeech}`);
+        try {
+          await this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${noSpeech}`);
+        } catch {
+          // Ignore HUD display errors so timing and status/outcome callbacks still run.
+        }
+        const displayDoneAt = this.timers.now();
+        this.sendTimingLog({
+          recMs,
+          stopToUploadMs,
+          encodeMs,
+          uploadMs,
+          respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+          fmt: uploadFmt,
+          bytes: uploadBytes,
+          pcm: pcmBytes,
+        });
         this.callbacks.onStatusChange?.(noSpeech);
+        this.callbacks.onVoiceOutcome?.({ kind: 'empty_speech', message: noSpeech });
         return;
       }
-      const rawMsg = err instanceof Error ? err.message : String(err);
       const msg =
         err instanceof BridgeApiError ? resolveBridgeErrorMessage(err.code, err.message) : rawMsg;
       this.mode = 'idle';
-      await this.showText(`${this.headerLine('idle')}\n${t('hud.error.generic', { message: msg })}`);
+      try {
+        await this.showTextSyncingOsMenu(`${this.headerLine('idle')}\n${t('hud.error.generic', { message: msg })}`);
+      } catch {
+        // Ignore HUD display errors so timing and status/outcome callbacks still run.
+      }
+      const displayDoneAt = this.timers.now();
+      this.sendTimingLog({
+        recMs,
+        stopToUploadMs,
+        encodeMs,
+        uploadMs,
+        respToDisplayMs: Math.max(0, displayDoneAt - respAt),
+        fmt: uploadFmt,
+        bytes: uploadBytes,
+        pcm: pcmBytes,
+      });
       this.callbacks.onStatusChange?.(t('status.errorWithMessage', { message: msg }));
+      this.callbacks.onVoiceOutcome?.({ kind: 'error', message: msg });
+    } finally {
+      this.voicePromptInFlight = false;
+      this.lastVoicePromptFinishedAt = this.timers.now();
     }
   }
 
@@ -1619,9 +1992,10 @@ export class G2HudController {
 
   private async handleEvent(event: EvenHubEvent): Promise<void> {
     if (event.audioEvent && this.mode === 'recording') {
+      const role = recordSpeakerAudioFrame(this.speakerDiag, event.audioEvent);
       const chunk = normalizePcmChunk(event.audioEvent.audioPcm);
       if (chunk && chunk.byteLength > 0) {
-        this.pcmChunks.push(chunk);
+        this.recordedFrames.push({ role, pcm: chunk });
       }
       return;
     }
@@ -1746,8 +2120,14 @@ export class G2HudController {
 
     if (evType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
       if (this.mode === 'confirm_prompt' && this.confirmView) {
+        const hadCountdown =
+          this.confirmCountdownTimer !== null ||
+          (typeof this.confirmView.countdownSec === 'number' && this.confirmView.countdownSec > 0);
+        if (hadCountdown) {
+          this.stopConfirmCountdown(true);
+        }
         const next = moveHudConfirmSelection(this.confirmView, 1);
-        if (next !== this.confirmView) {
+        if (next !== this.confirmView || hadCountdown) {
           this.confirmView = next;
           await this.showText(renderHudConfirmPrompt(this.confirmView));
         }
@@ -1836,8 +2216,14 @@ export class G2HudController {
 
     if (evType === OsEventTypeList.SCROLL_TOP_EVENT) {
       if (this.mode === 'confirm_prompt' && this.confirmView) {
+        const hadCountdown =
+          this.confirmCountdownTimer !== null ||
+          (typeof this.confirmView.countdownSec === 'number' && this.confirmView.countdownSec > 0);
+        if (hadCountdown) {
+          this.stopConfirmCountdown(true);
+        }
         const next = moveHudConfirmSelection(this.confirmView, -1);
-        if (next !== this.confirmView) {
+        if (next !== this.confirmView || hadCountdown) {
           this.confirmView = next;
           await this.showText(renderHudConfirmPrompt(this.confirmView));
         }

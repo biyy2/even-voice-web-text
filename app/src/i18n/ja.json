@@ -290,6 +290,7 @@
   "hud.header.whisper.on": "ささやき: ON",
   "hud.header.whisper.off": "ささやき: OFF",
   "settings.confirmBeforeSend.label": "送信前に質問を確認",
+  "settings.confirmAutoSeconds.label": "自動送信までの待機時間(秒)",
   "hud.confirm.header": "送信? | タップ:選択 | 2回:中止",
   "hud.confirm.yes": "はい",
   "hud.confirm.no": "いいえ",
@@ -303,5 +304,8 @@
   "history.restored": "項目を復元しました",
   "history.restoreFailed": "復元失敗: {message}",
   "history.deleteConfirmTitle": "履歴を完全に削除",
-  "history.deleteConfirmPrompt": "この履歴を完全に削除しますか？元に戻せません。"
+  "history.deleteConfirmPrompt": "この履歴を完全に削除しますか？元に戻せません。",
+  "settings.audioUploadFormat.label": "音声送信形式",
+  "settings.audioUploadFormat.auto": "自動 (Opus、既定)",
+  "settings.audioUploadFormat.wav": "WAV (非圧縮)"
 }

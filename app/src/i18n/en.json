@@ -290,6 +290,7 @@
   "hud.header.whisper.on": "Whisper: on",
   "hud.header.whisper.off": "Whisper: off",
   "settings.confirmBeforeSend.label": "Confirm before sending prompt",
+  "settings.confirmAutoSeconds.label": "Auto-send delay (sec)",
   "hud.confirm.header": "Send? | Tap:Select | 2x:Cancel",
   "hud.confirm.yes": "Yes",
   "hud.confirm.no": "No",
@@ -303,5 +304,8 @@
   "history.restored": "Entry restored",
   "history.restoreFailed": "Restore failed: {message}",
   "history.deleteConfirmTitle": "Delete permanently",
-  "history.deleteConfirmPrompt": "Permanently delete this entry? This cannot be undone."
+  "history.deleteConfirmPrompt": "Permanently delete this entry? This cannot be undone.",
+  "settings.audioUploadFormat.label": "Audio upload format",
+  "settings.audioUploadFormat.auto": "Auto (Opus, default)",
+  "settings.audioUploadFormat.wav": "WAV (uncompressed)"
 }

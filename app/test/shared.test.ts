@@ -195,9 +195,11 @@ describe('parseStoredConfig', () => {
       rememberToken: true,
       promptMode: 'detailed',
       whisperLang: 'ko',
+      audioUploadFormat: 'auto',
       quietVoiceBoost: false,
       quietVoiceStt: 'elevenlabs',
       confirmBeforeSend: false,
+      confirmAutoSeconds: 3,
       historyLimit: 20,
       historyScope: 'all',
     });
@@ -215,12 +217,18 @@ describe('parseStoredConfig', () => {
       rememberToken: false,
       promptMode: 'concise',
       whisperLang: 'auto',
+      audioUploadFormat: 'auto',
       quietVoiceBoost: false,
       quietVoiceStt: 'elevenlabs',
       confirmBeforeSend: false,
+      confirmAutoSeconds: 3,
       historyLimit: 20,
       historyScope: 'all',
     });
+
+    assert.equal(parseStoredConfig({ audioUploadFormat: 'wav' }).audioUploadFormat, 'wav');
+    assert.equal(parseStoredConfig({ audioUploadFormat: 'opus' }).audioUploadFormat, 'auto');
+    assert.equal(parseStoredConfig({ audioUploadFormat: 'invalid' }).audioUploadFormat, 'auto');
 
     assert.equal(parseStoredConfig({ historyLimit: '50' }).historyLimit, 50);
     assert.equal(parseStoredConfig({ historyLimit: '10' }).historyLimit, 10);
@@ -885,8 +893,8 @@ async function flushMicrotasks(count = 6): Promise<void> {
 }
 
 describe('PreviewSyncController', () => {
-  it('polls every 2500ms only when connected and visible, pauses when hidden, and refreshes immediately on resume', async () => {
-    assert.equal(DEFAULT_PREVIEW_SYNC_INTERVAL_MS, 2500);
+  it('polls every 700ms only when active, pauses when hidden, and refreshes immediately on resume', async () => {
+    assert.equal(DEFAULT_PREVIEW_SYNC_INTERVAL_MS, 700);
     const fake = createFakeIntervals();
     let connected = false;
     let visible = true;
@@ -915,10 +923,13 @@ describe('PreviewSyncController', () => {
     connected = true;
     ctrl.sync(true);
     await flushMicrotasks();
-    assert.equal(fake.active().length, 1);
-    assert.equal(fake.active()[0]!.ms, 2500);
+    assert.equal(fake.active().length, 0);
     assert.equal(fetchCalls.length, 1);
     assert.deepEqual(applied, ['img1']);
+
+    ctrl.beginPromptPolling();
+    assert.equal(fake.active().length, 1);
+    assert.equal(fake.active()[0]!.ms, 700);
 
     fake.fireActive();
     await flushMicrotasks();
@@ -933,13 +944,14 @@ describe('PreviewSyncController', () => {
     await flushMicrotasks();
     assert.equal(fetchCalls.length, 2);
 
-    // Resume and refresh immediately when visible again
+    // Resume and refresh immediately when visible again (polling resumes because prompt is active)
     visible = true;
     ctrl.handleVisibilityChange();
     await flushMicrotasks();
     assert.equal(fake.active().length, 1);
     assert.equal(fetchCalls.length, 3);
     assert.equal(fetchCalls[2], '"e2"');
+    ctrl.cancelPromptPolling();
     ctrl.stop();
   });
 
@@ -974,6 +986,7 @@ describe('PreviewSyncController', () => {
     });
 
     ctrl.sync(true);
+    ctrl.beginPromptPolling();
     await flushMicrotasks();
     fake.fireActive();
     await flushMicrotasks();
@@ -986,6 +999,7 @@ describe('PreviewSyncController', () => {
     assert.deepEqual(applied, ['frame-1', 'frame-2']);
     assert.deepEqual(discarded, ['dup-frame-1']);
     assert.equal(ctrl.getLastEtag(), '"hash-2"');
+    ctrl.cancelPromptPolling();
     ctrl.stop();
   });
 
@@ -1009,6 +1023,7 @@ describe('PreviewSyncController', () => {
     });
 
     ctrl.sync(true);
+    ctrl.beginPromptPolling();
     assert.equal(pending.length, 1);
     assert.equal(ctrl.isInFlight(), true);
 
@@ -1031,6 +1046,7 @@ describe('PreviewSyncController', () => {
     assert.equal(pending.length, 2);
     assert.equal(ctrl.isInFlight(), false);
     assert.deepEqual(applied, ['img-a', 'img-b']);
+    ctrl.cancelPromptPolling();
     ctrl.stop();
   });
 
@@ -1056,6 +1072,7 @@ describe('PreviewSyncController', () => {
     });
 
     ctrl.sync(true);
+    ctrl.beginPromptPolling();
     await flushMicrotasks();
     fake.fireActive();
     await flushMicrotasks();
@@ -1071,6 +1088,7 @@ describe('PreviewSyncController', () => {
     await flushMicrotasks();
     assert.equal(fetches, 2);
     assert.deepEqual(applied, ['img-1', 'img-2']);
+    ctrl.cancelPromptPolling();
     ctrl.stop();
   });
 
@@ -1099,6 +1117,7 @@ describe('PreviewSyncController', () => {
     });
 
     ctrl.sync(true);
+    ctrl.beginPromptPolling();
     assert.equal(resolvers.length, 1);
     ctrl.reset();
     resolvers[0]!({ changed: true, etag: '"old"', image: 'stale-img' });
@@ -1119,6 +1138,7 @@ describe('PreviewSyncController', () => {
     await flushMicrotasks();
     assert.deepEqual(applied, ['fresh-img']);
     assert.equal(ctrl.getLastEtag(), '"new"');
+    ctrl.cancelPromptPolling();
     ctrl.stop();
   });
 });
@@ -1561,6 +1581,7 @@ describe('PCM normalization, odd-byte WAV alignment, thinking screen, and manual
     });
 
     ctrl.sync(true);
+    ctrl.beginPromptPolling();
     await flushMicrotasks();
     fake.fireActive();
     await flushMicrotasks();
@@ -1569,6 +1590,7 @@ describe('PCM normalization, odd-byte WAV alignment, thinking screen, and manual
     await flushMicrotasks();
 
     assert.deepEqual(sentEtags, [null, '"e1"', null, '"e3"']);
+    ctrl.cancelPromptPolling();
     ctrl.stop();
   });
 });

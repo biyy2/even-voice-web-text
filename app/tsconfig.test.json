@@ -12,5 +12,5 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["node"]
   },
-  "include": ["src/shared.ts", "src/api.ts", "src/hud.ts", "src/i18n/**/*.ts", "src/i18n/*.json", "test/**/*.ts"]
+  "include": ["src/shared.ts", "src/audio-opus.ts", "src/api.ts", "src/hud.ts", "src/i18n/**/*.ts", "src/i18n/*.json", "test/**/*.ts"]
 }

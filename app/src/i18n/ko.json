@@ -126,7 +126,7 @@
   "reply.detail.genericError": "오류가 발생했습니다",
   "reply.detail.newChatStarted": "새 대화를 시작했습니다. 프롬프트를 보내면 여기에 응답이 표시됩니다.",
   "reply.detail.showingHistoryItem": "선택한 기록 항목 표시 중",
-  "reply.detail.noSpeechDetected": "음성이 감지되지 않았습니다.",
+  "reply.detail.noSpeechDetected": "인식된 말이 없어요",
   "reply.detail.noSavedReply": "저장된 응답이 없습니다.",
   "reply.detail.latestSavedReply": "최근 저장된 응답",
   "settings.promptMode.label": "프롬프트 모드",
@@ -290,6 +290,7 @@
   "hud.header.whisper.on": "속삭임: 켜짐",
   "hud.header.whisper.off": "속삭임: 꺼짐",
   "settings.confirmBeforeSend.label": "질문 보내기 전 확인",
+  "settings.confirmAutoSeconds.label": "자동 전송 대기 시간(초)",
   "hud.confirm.header": "보낼까요? | 탭:선택 | 2회:취소",
   "hud.confirm.yes": "예",
   "hud.confirm.no": "아니오",
@@ -303,5 +304,8 @@
   "history.restored": "항목을 복원했습니다",
   "history.restoreFailed": "복원 실패: {message}",
   "history.deleteConfirmTitle": "기록 영구 삭제",
-  "history.deleteConfirmPrompt": "이 기록을 영구적으로 삭제할까요? 이 작업은 되돌릴 수 없습니다."
+  "history.deleteConfirmPrompt": "이 기록을 영구적으로 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
+  "settings.audioUploadFormat.label": "음성 전송 형식",
+  "settings.audioUploadFormat.auto": "자동 (Opus, 기본)",
+  "settings.audioUploadFormat.wav": "WAV (압축 안 함)"
 }

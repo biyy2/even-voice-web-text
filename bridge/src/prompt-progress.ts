@@ -105,6 +105,21 @@ export class PromptProgressTracker {
     return true;
   }
 
+  updateProgress(requestId: number, rawText: string): boolean {
+    const snap = this.findActive(requestId);
+    if (!snap || snap.phase === 'streaming') return false;
+    const cleaned = cleanAnswerText(rawText).text;
+    if (!cleaned) return false;
+    const capped = capPartialTail(cleaned, MAX_STREAMING_PARTIAL_CHARS);
+    if (capped === snap.text) return false;
+    snap.text = capped;
+    snap.seq += 1;
+    if (snap.phase === 'sending') {
+      snap.phase = 'waiting';
+    }
+    return true;
+  }
+
   finish(
     requestId: number,
     opts: { phase: BridgePhase; finalText?: string; clearText?: boolean },

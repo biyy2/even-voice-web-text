@@ -290,6 +290,7 @@
   "hud.header.whisper.on": "Flüstern: ein",
   "hud.header.whisper.off": "Flüstern: aus",
   "settings.confirmBeforeSend.label": "Vor dem Senden bestätigen",
+  "settings.confirmAutoSeconds.label": "Autom. Senden nach (Sek.)",
   "hud.confirm.header": "Senden? | Tippen:OK | 2x:Abbr.",
   "hud.confirm.yes": "Ja",
   "hud.confirm.no": "Nein",
@@ -303,5 +304,8 @@
   "history.restored": "Eintrag wiederhergestellt",
   "history.restoreFailed": "Wiederherstellen fehlgeschlagen: {message}",
   "history.deleteConfirmTitle": "Dauerhaft löschen",
-  "history.deleteConfirmPrompt": "Diesen Eintrag dauerhaft löschen? Dies kann nicht rückgängig gemacht werden."
+  "history.deleteConfirmPrompt": "Diesen Eintrag dauerhaft löschen? Dies kann nicht rückgängig gemacht werden.",
+  "settings.audioUploadFormat.label": "Audio-Upload-Format",
+  "settings.audioUploadFormat.auto": "Automatisch (Opus, Standard)",
+  "settings.audioUploadFormat.wav": "WAV (unkomprimiert)"
 }

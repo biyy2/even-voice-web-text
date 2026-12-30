@@ -206,7 +206,127 @@ const EVWT_BOT_TURN_CONTAINER_SELECTOR = [
   'model-response',
 ].join(', ');
 
-const EVWT_BUILTIN_IGNORE_SELECTOR = '.sr-only, [class~="sr-only"]';
+  const EVWT_BUILTIN_IGNORE_SELECTOR = '.sr-only, [class~="sr-only"]';
+
+const EVWT_GENERIC_PROGRESS_LIVE_SELECTORS = [
+  '[role="status"]',
+  '[aria-live="polite"]',
+  '[aria-live="assertive"]',
+];
+
+function evwtIsNoiseProgressLine(line) {
+  const s = String(line || '').replace(/\\s+/g, ' ').trim();
+  if (s.length < 2) return true;
+  if (/^\\d+\\s*(?:\\/|of)\\s*\\d+$/i.test(s)) return true;
+  if (/^[\\d\\s/:.,\\-\\u2013\\u2014\\u2022\\u00b7]+$/.test(s)) return true;
+  if (/^(?:(?:today|yesterday|오늘|어제)(?:\\s+at)?\\s+)?(?:(?:오전|오후|am|pm)\\s+)?\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s*(?:am|pm))?$/i.test(s)) return true;
+  if (/^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}(?:[T\\s]+(?:(?:오전|오후|am|pm)\\s+)?\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s*(?:am|pm))?)?$/i.test(s)) return true;
+  if (/^(?:\\d{4}년\\s*)?\\d{1,2}월\\s*\\d{1,2}일(?:\\s+(?:(?:오전|오후)\\s+)?\\d{1,2}:\\d{2}(?::\\d{2})?)?$/i.test(s)) return true;
+  if (/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?\\s+\\d{1,2}(?:,?\\s+\\d{4})?(?:[,\\s]+(?:at\\s+)?\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s*(?:am|pm))?)?$/i.test(s)) return true;
+  return false;
+}
+
+function evwtCleanProgressCandidate(text, normPrompt) {
+  const norm = evwtNormSpace(text);
+  if (!norm) return '';
+  const stripped = evwtStripEchoedPrompt(norm, normPrompt);
+  if (!stripped) return '';
+  const kept = [];
+  for (const rawLine of stripped.split('\\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (normPrompt && evwtNormSpace(line) === normPrompt) continue;
+    if (evwtIsNoiseProgressLine(line)) continue;
+    kept.push(line);
+  }
+  return kept.join('\\n').trim();
+}
+
+function evwtContainsAnySelectorDeep(root, selectors, useShadow) {
+  if (!root || !Array.isArray(selectors) || selectors.length === 0) return false;
+  for (const sel of selectors) {
+    if (!sel) continue;
+    if (evwtQueryAllDeep(root, sel, useShadow).length > 0) return true;
+  }
+  return false;
+}
+
+function evwtShouldSkipProgressNode(node, rootEl, ignores, exemptSelectors, useShadow) {
+  if (!node || node.nodeType !== 1) return false;
+  const tag = (node.tagName || '').toUpperCase();
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'SVG') return true;
+  if (node.hasAttribute('hidden')) return true;
+  if ((node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
+  if (node.classList && typeof node.classList.contains === 'function' && node.classList.contains('sr-only')) return true;
+  try {
+    if (node.matches && node.matches(EVWT_BUILTIN_IGNORE_SELECTOR)) return true;
+  } catch (_) {}
+  if (evwtIsUserMessageElement(node)) return true;
+  const isExempt = node === rootEl || (Array.isArray(exemptSelectors) && exemptSelectors.length > 0 && evwtNodeMatchesAny(node, exemptSelectors));
+  if (node !== rootEl) {
+    const st = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
+    if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return true;
+    if (evwtIsVisuallyHidden(node, st, null)) return true;
+  }
+  if (isExempt) return false;
+  if (Array.isArray(ignores) && ignores.length > 0 && evwtNodeMatchesAny(node, ignores)) {
+    if (Array.isArray(exemptSelectors) && exemptSelectors.length > 0 && evwtContainsAnySelectorDeep(node, exemptSelectors, useShadow)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function evwtExtractProgressText(el, ignoreSelectors, exemptSelectors, useShadow) {
+  if (!el) return '';
+  const ignores = Array.isArray(ignoreSelectors) ? ignoreSelectors : [];
+  const exempts = Array.isArray(exemptSelectors) ? exemptSelectors : [];
+  const blockTags = new Set(['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'PRE', 'BLOCKQUOTE', 'SECTION', 'ARTICLE']);
+  let out = '';
+  function walk(node) {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      out += node.nodeValue || '';
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = (node.tagName || '').toUpperCase();
+    if (evwtShouldSkipProgressNode(node, el, ignores, exempts, useShadow)) return;
+    if (evwtIsTableElement(node)) {
+      const tableText = evwtExtractTableText(node, ignores, []);
+      if (tableText) {
+        if (out.length > 0 && !out.endsWith('\\n')) out += '\\n';
+        out += tableText;
+        if (!out.endsWith('\\n')) out += '\\n';
+      }
+      return;
+    }
+    if (tag === 'SLOT') {
+      if (typeof node.assignedNodes === 'function' && node.assignedNodes().length > 0) return;
+      for (const child of node.childNodes) walk(child);
+      return;
+    }
+    if (tag === 'BR') {
+      out += '\\n';
+      return;
+    }
+    if (tag === 'LI') {
+      out += '\\n- ';
+    } else if (blockTags.has(tag) && out.length > 0 && !out.endsWith('\\n')) {
+      out += '\\n';
+    }
+    if (node.shadowRoot) {
+      for (const child of node.shadowRoot.childNodes) walk(child);
+    }
+    for (const child of node.childNodes) walk(child);
+    if (blockTags.has(tag) && out.length > 0 && !out.endsWith('\\n')) {
+      out += '\\n';
+    }
+  }
+  walk(el);
+  return evwtNormSpace(out);
+}
 
 function evwtIsInsideNode(node, root) {
   if (!node || !root) return false;
@@ -1237,6 +1357,7 @@ export const CLICK_SUBMIT_FN = new Function(
 
 export interface SnapshotArgs {
   responseSelectors: string[];
+  progressSelectors?: string[];
   ignoreSelectors: string[];
   useShadow: boolean;
   completionSelectors?: string[];
@@ -1255,6 +1376,7 @@ export interface ReplySnapshot {
   lastText: string;
   genericTexts: string[];
   selectorStates?: Record<string, SelectorSnapshot>;
+  progressStates?: Record<string, SelectorSnapshot>;
   snapshotId?: string;
   userMessageCount?: number;
   streaming: boolean;
@@ -1263,10 +1385,12 @@ export interface ReplySnapshot {
 export const TAKE_SNAPSHOT_FN = new Function(
   'args',
   `${DOM_HELPERS_JS}
-  const { responseSelectors, ignoreSelectors, useShadow, completionSelectors, waitingSelectors, streamingSelectors } = args;
+  const { responseSelectors, progressSelectors, ignoreSelectors, useShadow, completionSelectors, waitingSelectors, streamingSelectors } = args;
   const existingEls = new WeakSet();
   const existingDomEls = new WeakSet();
   const elementTexts = new WeakMap();
+  const existingProgressEls = new WeakSet();
+  const progressElementTexts = new WeakMap();
   const existingCompletionEls = new WeakSet();
   const baselineCompletionChain = new WeakMap();
   const existingLoadingEls = new WeakSet();
@@ -1277,6 +1401,8 @@ export const TAKE_SNAPSHOT_FN = new Function(
     existingEls,
     existingDomEls,
     elementTexts,
+    existingProgressEls,
+    progressElementTexts,
     existingCompletionEls,
     baselineCompletionChain,
     existingLoadingEls,
@@ -1331,6 +1457,52 @@ export const TAKE_SNAPSHOT_FN = new Function(
       lastText = selLastText;
     }
   }
+  const progressStates = {};
+  const explicitProgressSels = Array.isArray(progressSelectors) ? progressSelectors.filter(Boolean) : [];
+  if (explicitProgressSels.length > 0) {
+    const exemptSels = [
+      ...explicitProgressSels,
+      ...(Array.isArray(waitingSelectors) ? waitingSelectors : []),
+      ...EVWT_DEFAULT_WAITING_SELECTORS,
+    ];
+    for (const sel of explicitProgressSels) {
+      const allEls = evwtQueryAllDeep(document, sel, useShadow).filter((el) => !evwtIsUserMessageElement(el));
+      let visibleCount = 0;
+      let visibleLastText = '';
+      for (const el of allEls) {
+        existingProgressEls.add(el);
+        const vis = evwtIsVisible(el);
+        const t = vis ? evwtExtractProgressText(el, ignoreSelectors, exemptSels, useShadow) : '';
+        progressElementTexts.set(el, t);
+        if (vis) {
+          visibleCount += 1;
+          visibleLastText = t;
+        }
+      }
+      progressStates[sel] = { count: visibleCount, lastText: visibleLastText };
+    }
+  } else {
+    const waitSels = [
+      ...(Array.isArray(waitingSelectors) ? waitingSelectors : []),
+      ...EVWT_DEFAULT_WAITING_SELECTORS,
+    ];
+    for (const sel of waitSels) {
+      const allEls = evwtQueryAllDeep(document, sel, useShadow).filter((el) => !evwtIsUserMessageElement(el));
+      for (const el of allEls) {
+        existingProgressEls.add(el);
+        const t = evwtIsVisible(el) ? evwtExtractProgressText(el, ignoreSelectors, waitSels, useShadow) : '';
+        progressElementTexts.set(el, t);
+      }
+    }
+    for (const sel of EVWT_GENERIC_PROGRESS_LIVE_SELECTORS) {
+      const allEls = evwtQueryAllDeep(document, sel, useShadow).filter((el) => !evwtIsUserMessageElement(el));
+      for (const el of allEls) {
+        existingProgressEls.add(el);
+        const t = evwtIsVisible(el) ? evwtExtractProgressText(el, ignoreSelectors, [], useShadow) : '';
+        progressElementTexts.set(el, t);
+      }
+    }
+  }
   const genericTexts = [];
   const candidates = evwtQueryAllDeep(document, '[aria-live], [role="log"], article, main p, main div, section p, body > div', useShadow);
   for (const el of candidates) {
@@ -1343,7 +1515,7 @@ export const TAKE_SNAPSHOT_FN = new Function(
     if (t && t.length >= 2) genericTexts.push(t);
   }
   const userMessageCount = evwtCountVisibleUserMessages(useShadow);
-  return { matchedSelector, matchCount, lastText, genericTexts, selectorStates, snapshotId, userMessageCount };
+  return { matchedSelector, matchCount, lastText, genericTexts, selectorStates, progressStates, snapshotId, userMessageCount };
 `,
 ) as (args: SnapshotArgs) => Omit<ReplySnapshot, 'streaming'>;
 
@@ -2016,6 +2188,7 @@ export const DISPOSE_SNAPSHOT_FN = new Function(
 
 export interface PollReplyArgs {
   responseSelectors: string[];
+  progressSelectors?: string[];
   streamingSelectors: string[];
   ignoreSelectors: string[];
   useShadow: boolean;
@@ -2031,10 +2204,13 @@ export interface PollReplyResult {
   streaming: boolean;
   loading: boolean;
   progress: boolean;
+  progressText?: string;
+  progressSource?: string;
   completionDetected: boolean;
   mutationSeq: number;
   msSinceLastMutation: number | null;
   source: string;
+  isGenericSource?: boolean;
 }
 
 export const POLL_REPLY_FN = new Function(
@@ -2042,6 +2218,7 @@ export const POLL_REPLY_FN = new Function(
   `${DOM_HELPERS_JS}
   const {
     responseSelectors,
+    progressSelectors,
     streamingSelectors,
     ignoreSelectors,
     useShadow,
@@ -2058,18 +2235,27 @@ export const POLL_REPLY_FN = new Function(
   let progress = false;
   let source = 'none';
   let activeEl = null;
+  let replyMatchedProgressText = '';
+  let replyMatchedProgressSource = 'none';
   const snapStore = evwtGetSnapshotStore();
   const snapRecord = snapStore && snapshot && snapshot.snapshotId ? snapStore.get(snapshot.snapshotId) : null;
   const existingEls = snapRecord ? snapRecord.existingEls : null;
   const existingDomEls = snapRecord ? snapRecord.existingDomEls : null;
   const elementTexts = snapRecord ? snapRecord.elementTexts : null;
+  const existingProgressEls = snapRecord ? snapRecord.existingProgressEls : null;
+  const progressElementTexts = snapRecord ? snapRecord.progressElementTexts : null;
   const existingCompletionEls = snapRecord ? snapRecord.existingCompletionEls : null;
   const baselineCompletionChain = snapRecord ? snapRecord.baselineCompletionChain : null;
   const existingLoadingEls = snapRecord ? snapRecord.existingLoadingEls : null;
   const baselineResponseEls = snapRecord && Array.isArray(snapRecord.baselineResponseEls) ? snapRecord.baselineResponseEls : [];
   const states = snapshot && snapshot.selectorStates ? snapshot.selectorStates : null;
+  const progressStates = snapshot && snapshot.progressStates ? snapshot.progressStates : null;
+  const hasSpecificResponseSelector =
+    Array.isArray(responseSelectors) &&
+    responseSelectors.some((sel) => typeof sel === 'string' && !evwtIsGenericContainerSelector(sel));
 
   for (const sel of responseSelectors) {
+    if (hasSpecificResponseSelector && evwtIsGenericContainerSelector(sel)) continue;
     const prev = states && Object.prototype.hasOwnProperty.call(states, sel)
       ? states[sel]
       : snapshot.matchedSelector === sel
@@ -2093,7 +2279,13 @@ export const POLL_REPLY_FN = new Function(
     for (let i = newEls.length - 1; i >= 0; i -= 1) {
       const el = newEls[i];
       if (evwtIsWaitingElement(el, waitingSelectors)) {
-        if (!selProgressEl) selProgressEl = el;
+        if (!selProgressEl) {
+          selProgressEl = el;
+          if (!replyMatchedProgressText) {
+            replyMatchedProgressText = evwtCleanProgressCandidate(evwtExtractProgressText(el, ignoreSelectors, waitingSelectors, useShadow), normPrompt);
+            replyMatchedProgressSource = sel;
+          }
+        }
         continue;
       }
       const currentText = evwtExtractText(el, ignoreSelectors, waitingSelectors);
@@ -2108,7 +2300,13 @@ export const POLL_REPLY_FN = new Function(
       const candidate = isMixedOrGeneric ? evwtStripEchoedPrompt(currentText, normPrompt) : currentText;
       if (!candidate) continue;
       if (progressRegexes.length > 0 && evwtIsProgressText(candidate, progressRegexes)) {
-        if (!selProgressEl) selProgressEl = el;
+        if (!selProgressEl) {
+          selProgressEl = el;
+          if (!replyMatchedProgressText) {
+            replyMatchedProgressText = evwtCleanProgressCandidate(candidate, normPrompt);
+            replyMatchedProgressSource = sel;
+          }
+        }
         continue;
       }
       selCandidate = candidate;
@@ -2126,6 +2324,10 @@ export const POLL_REPLY_FN = new Function(
           const ownPrevWait = elementTexts && elementTexts.has(el) ? elementTexts.get(el) : (i === els.length - 1 ? prev.lastText : '');
           if (waitText !== ownPrevWait && !selProgressEl) {
             selProgressEl = el;
+            if (!replyMatchedProgressText) {
+              replyMatchedProgressText = evwtCleanProgressCandidate(evwtExtractProgressText(el, ignoreSelectors, waitingSelectors, useShadow), normPrompt);
+              replyMatchedProgressSource = sel;
+            }
           }
           continue;
         }
@@ -2143,7 +2345,13 @@ export const POLL_REPLY_FN = new Function(
           : currentText;
         if (!candidate) continue;
         if (progressRegexes.length > 0 && evwtIsProgressText(candidate, progressRegexes)) {
-          if (!selProgressEl) selProgressEl = el;
+          if (!selProgressEl) {
+            selProgressEl = el;
+            if (!replyMatchedProgressText) {
+              replyMatchedProgressText = evwtCleanProgressCandidate(candidate, normPrompt);
+              replyMatchedProgressSource = sel;
+            }
+          }
           continue;
         }
         selCandidate = candidate;
@@ -2167,7 +2375,7 @@ export const POLL_REPLY_FN = new Function(
   }
 
   // Generic heuristic fallback: largest newly added text block excluding echoed prompt
-  if (!text && !progress) {
+  if (!text && !progress && !hasSpecificResponseSelector) {
     const seenPrev = new Set(snapshot.genericTexts || []);
     if (snapshot.lastText) seenPrev.add(snapshot.lastText);
     if (states) {
@@ -2193,6 +2401,10 @@ export const POLL_REPLY_FN = new Function(
         if (!isExisting || waitText !== ownPrevWait) {
           sawGenericProgress = true;
           sawGenericProgressEl = el;
+          if (!replyMatchedProgressText) {
+            replyMatchedProgressText = evwtCleanProgressCandidate(evwtExtractProgressText(el, ignoreSelectors, waitingSelectors, useShadow), normPrompt);
+            replyMatchedProgressSource = 'generic-diff';
+          }
         }
         continue;
       }
@@ -2234,6 +2446,10 @@ export const POLL_REPLY_FN = new Function(
       if (progressRegexes.length > 0 && evwtIsProgressText(delta, progressRegexes)) {
         sawGenericProgress = true;
         sawGenericProgressEl = el;
+        if (!replyMatchedProgressText) {
+          replyMatchedProgressText = evwtCleanProgressCandidate(delta, normPrompt);
+          replyMatchedProgressSource = 'generic-diff';
+        }
         continue;
       }
       if (delta.length > best.length) {
@@ -2249,6 +2465,168 @@ export const POLL_REPLY_FN = new Function(
       progress = true;
       source = 'generic-diff';
       activeEl = sawGenericProgressEl;
+    }
+  }
+
+  // Independent live progress extraction (never leaks into final reply text/completion).
+  let progressText = '';
+  let progressSource = 'none';
+  const explicitProgressSels = Array.isArray(progressSelectors) ? progressSelectors.filter(Boolean) : [];
+  if (explicitProgressSels.length > 0) {
+    const exemptSels = [
+      ...explicitProgressSels,
+      ...(Array.isArray(waitingSelectors) ? waitingSelectors : []),
+      ...EVWT_DEFAULT_WAITING_SELECTORS,
+    ];
+    for (const sel of explicitProgressSels) {
+      const prevProg = progressStates && Object.prototype.hasOwnProperty.call(progressStates, sel)
+        ? progressStates[sel]
+        : { count: 0, lastText: '' };
+      const els = evwtQueryAllDeep(document, sel, useShadow).filter(
+        (el) => evwtIsVisible(el) && !evwtIsUserMessageElement(el) && !evwtIsInUnrelatedLandmark(el, null),
+      );
+      if (els.length === 0) continue;
+      const newEls = existingProgressEls
+        ? els.filter((el) => !existingProgressEls.has(el))
+        : els.length > prevProg.count
+          ? els.slice(prevProg.count)
+          : [];
+      const newElSet = new Set(newEls);
+
+      for (let i = newEls.length - 1; i >= 0; i -= 1) {
+        const el = newEls[i];
+        const raw = evwtExtractProgressText(el, ignoreSelectors, exemptSels, useShadow);
+        const cleaned = evwtCleanProgressCandidate(raw, normPrompt);
+        if (cleaned) {
+          progressText = cleaned;
+          progressSource = sel;
+          break;
+        }
+      }
+      if (progressText) break;
+
+      for (let i = els.length - 1; i >= 0; i -= 1) {
+        const el = els[i];
+        if (newElSet.has(el)) continue;
+        const ownPrev = progressElementTexts && progressElementTexts.has(el)
+          ? progressElementTexts.get(el)
+          : (i === els.length - 1 ? prevProg.lastText : '');
+        const raw = evwtExtractProgressText(el, ignoreSelectors, exemptSels, useShadow);
+        if (!raw || raw === ownPrev) continue;
+        const delta = evwtStripPreviousPrefix(raw, ownPrev);
+        const cleaned = evwtCleanProgressCandidate(delta, normPrompt);
+        if (cleaned) {
+          progressText = cleaned;
+          progressSource = sel;
+          break;
+        }
+      }
+      if (progressText) break;
+    }
+  } else {
+    if (replyMatchedProgressText) {
+      progressText = replyMatchedProgressText;
+      progressSource = replyMatchedProgressSource;
+    }
+    if (!progressText) {
+      const waitSels = [
+        ...(Array.isArray(waitingSelectors) ? waitingSelectors : []),
+        ...EVWT_DEFAULT_WAITING_SELECTORS,
+      ];
+      for (const sel of waitSels) {
+        const els = evwtQueryAllDeep(document, sel, useShadow).filter(
+          (el) => evwtIsVisible(el) && !evwtIsUserMessageElement(el) && !evwtIsInUnrelatedLandmark(el, null),
+        );
+        if (els.length === 0) continue;
+        const newEls = existingProgressEls ? els.filter((el) => !existingProgressEls.has(el)) : els;
+        const newElSet = new Set(newEls);
+        for (let i = newEls.length - 1; i >= 0; i -= 1) {
+          const el = newEls[i];
+          const cleaned = evwtCleanProgressCandidate(evwtExtractProgressText(el, ignoreSelectors, waitSels, useShadow), normPrompt);
+          if (cleaned) {
+            progressText = cleaned;
+            progressSource = sel;
+            break;
+          }
+        }
+        if (progressText) break;
+        for (let i = els.length - 1; i >= 0; i -= 1) {
+          const el = els[i];
+          if (newElSet.has(el)) continue;
+          const ownPrev = progressElementTexts && progressElementTexts.has(el) ? progressElementTexts.get(el) : '';
+          const raw = evwtExtractProgressText(el, ignoreSelectors, waitSels, useShadow);
+          if (!raw || raw === ownPrev) continue;
+          const cleaned = evwtCleanProgressCandidate(evwtStripPreviousPrefix(raw, ownPrev), normPrompt);
+          if (cleaned) {
+            progressText = cleaned;
+            progressSource = sel;
+            break;
+          }
+        }
+        if (progressText) break;
+      }
+    }
+    if (!progressText) {
+      const specificResponseSels = hasSpecificResponseSelector
+        ? responseSelectors.filter((s) => typeof s === 'string' && !evwtIsGenericContainerSelector(s))
+        : [];
+      const docRoot = document.body || document.documentElement;
+      for (const sel of EVWT_GENERIC_PROGRESS_LIVE_SELECTORS) {
+        const isStatusRole = sel === '[role="status"]';
+        const els = evwtQueryAllDeep(document, sel, useShadow).filter((el) => {
+          if (!evwtIsVisible(el)) return false;
+          if (evwtIsUserMessageElement(el)) return false;
+          if (evwtIsInUnrelatedLandmark(el, null)) return false;
+          if (evwtIsIgnoredWithin(el, docRoot, ignoreSelectors)) return false;
+          if (isStatusRole) {
+            if (!evwtIsStatusWaitingElement(el)) return false;
+          } else {
+            if (el.children && el.children.length > 20) return false;
+            try {
+              if (el.querySelector && el.querySelector('table, h1, h2, h3, h4, h5, h6, pre')) return false;
+            } catch (_) {}
+            if (specificResponseSels.length > 0) {
+              if (evwtNodeMatchesAny(el, specificResponseSels)) return false;
+              let containsReply = false;
+              for (const rs of specificResponseSels) {
+                if (evwtQueryAllDeep(el, rs, useShadow).some(evwtIsVisible)) {
+                  containsReply = true;
+                  break;
+                }
+              }
+              if (containsReply) return false;
+            }
+          }
+          return true;
+        });
+        if (els.length === 0) continue;
+        const newEls = existingProgressEls ? els.filter((el) => !existingProgressEls.has(el)) : els;
+        const newElSet = new Set(newEls);
+        for (let i = newEls.length - 1; i >= 0; i -= 1) {
+          const el = newEls[i];
+          const cleaned = evwtCleanProgressCandidate(evwtExtractProgressText(el, ignoreSelectors, [], useShadow), normPrompt);
+          if (cleaned && cleaned !== text && cleaned.length <= 300 && cleaned.split('\\n').length <= 4) {
+            progressText = cleaned;
+            progressSource = sel;
+            break;
+          }
+        }
+        if (progressText) break;
+        for (let i = els.length - 1; i >= 0; i -= 1) {
+          const el = els[i];
+          if (newElSet.has(el)) continue;
+          const ownPrev = progressElementTexts && progressElementTexts.has(el) ? progressElementTexts.get(el) : '';
+          const raw = evwtExtractProgressText(el, ignoreSelectors, [], useShadow);
+          if (!raw || raw === ownPrev) continue;
+          const cleaned = evwtCleanProgressCandidate(evwtStripPreviousPrefix(raw, ownPrev), normPrompt);
+          if (cleaned && cleaned !== text && cleaned.length <= 300 && cleaned.split('\\n').length <= 4) {
+            progressText = cleaned;
+            progressSource = sel;
+            break;
+          }
+        }
+        if (progressText) break;
+      }
     }
   }
 
@@ -2318,15 +2696,21 @@ export const POLL_REPLY_FN = new Function(
     ? Math.max(0, Date.now() - snapRecord.lastMutationAt)
     : null;
 
+  const isGenericSource =
+    !source || source === 'none' || source === 'generic-diff' || evwtIsGenericContainerSelector(source);
+
   return {
     text,
     streaming: loading || progress,
     loading,
     progress,
+    progressText,
+    progressSource,
     completionDetected,
     mutationSeq,
     msSinceLastMutation,
     source,
+    isGenericSource,
   };
 `,
 ) as (args: PollReplyArgs) => PollReplyResult;
@@ -3259,3 +3643,40 @@ export const PICK_ELEMENT_FN = new Function(
   };
 `,
 ) as (args: PickElementArgs) => PickElementEvalResult;
+
+export interface ProbeInputReadyArgs {
+  selectors: string[];
+  genericSelectors: string[];
+  useShadow: boolean;
+}
+
+export interface ProbeInputReadyResult {
+  found: boolean;
+  reason?: string;
+}
+
+// Read-only counterpart to INJECT_INPUT_FN's findInput: never focuses, clicks, or types.
+export const PROBE_INPUT_READY_FN = new Function(
+  'args',
+  `${DOM_HELPERS_JS}
+  const { selectors, genericSelectors, useShadow } = args;
+  function findInput(sels) {
+    for (const sel of sels) {
+      const els = evwtQueryAllDeep(document, sel, useShadow);
+      for (const el of els) {
+        if (!evwtIsVisible(el)) continue;
+        if (evwtIsControlDisabled(el) || el.readOnly) continue;
+        if (!evwtIsTextLikeInput(el) && !evwtIsContentEditableEl(el)) {
+          const resolved = evwtFindInnerEditable(el, useShadow);
+          if (resolved.control === el) continue;
+        }
+        return { el, sel };
+      }
+    }
+    return null;
+  }
+  const found = findInput(selectors) || findInput(genericSelectors);
+  if (!found) return { found: false, reason: 'No visible input element found' };
+  return { found: true };
+`,
+) as (args: ProbeInputReadyArgs) => ProbeInputReadyResult;

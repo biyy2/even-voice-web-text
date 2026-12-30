@@ -73,6 +73,13 @@ export interface BridgeConfig {
   promptReplyStartTimeoutMs: number;
   sttTimeoutMs: number;
   promptClientIdleAbortMs: number;
+  bridgeLogDir: string;
+  bridgeLogFileEnabled: boolean;
+  sessionCheckIntervalMin: number;
+  chromeLowMemory: boolean;
+  chromeMemLogMinutes: number;
+  chromeIdleRestartMb: number;
+  chromeIdleRestartIdleMinutes: number;
 }
 
 export type SttProvider = 'local' | 'gemini' | 'openai' | 'groq' | 'elevenlabs' | 'clova';
@@ -171,6 +178,99 @@ export const MAX_STT_TIMEOUT_MS = 120_000;
 export const DEFAULT_PROMPT_CLIENT_IDLE_ABORT_MS = 15_000;
 export const MIN_PROMPT_CLIENT_IDLE_ABORT_MS = 200;
 export const MAX_PROMPT_CLIENT_IDLE_ABORT_MS = 300_000;
+
+export const DEFAULT_SESSION_CHECK_INTERVAL_MIN = 5;
+export const MIN_SESSION_CHECK_INTERVAL_MIN = 0;
+export const MAX_SESSION_CHECK_INTERVAL_MIN = 1440;
+
+export const DEFAULT_CHROME_LOW_MEMORY = true;
+
+export const DEFAULT_CHROME_MEM_LOG_MINUTES = 5;
+export const MIN_CHROME_MEM_LOG_MINUTES = 0;
+export const MAX_CHROME_MEM_LOG_MINUTES = 1440;
+
+export const DEFAULT_CHROME_IDLE_RESTART_MB = 0;
+export const MIN_CHROME_IDLE_RESTART_MB = 0;
+export const MAX_CHROME_IDLE_RESTART_MB = 16384;
+
+export const DEFAULT_CHROME_IDLE_RESTART_IDLE_MINUTES = 10;
+export const MIN_CHROME_IDLE_RESTART_IDLE_MINUTES = 1;
+export const MAX_CHROME_IDLE_RESTART_IDLE_MINUTES = 1440;
+
+function parseClampedInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (val === undefined || val === null || typeof val === 'boolean') return fallback;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(val)));
+  }
+  return fallback;
+}
+
+export function parseChromeMemLogMinutes(
+  val: unknown,
+  fallback = DEFAULT_CHROME_MEM_LOG_MINUTES,
+): number {
+  return parseClampedInt(val, fallback, MIN_CHROME_MEM_LOG_MINUTES, MAX_CHROME_MEM_LOG_MINUTES);
+}
+
+export function parseChromeIdleRestartMb(
+  val: unknown,
+  fallback = DEFAULT_CHROME_IDLE_RESTART_MB,
+): number {
+  return parseClampedInt(val, fallback, MIN_CHROME_IDLE_RESTART_MB, MAX_CHROME_IDLE_RESTART_MB);
+}
+
+export function parseChromeIdleRestartIdleMinutes(
+  val: unknown,
+  fallback = DEFAULT_CHROME_IDLE_RESTART_IDLE_MINUTES,
+): number {
+  return parseClampedInt(
+    val,
+    fallback,
+    MIN_CHROME_IDLE_RESTART_IDLE_MINUTES,
+    MAX_CHROME_IDLE_RESTART_IDLE_MINUTES,
+  );
+}
+
+export function resolveBridgeLogDir(
+  envLogDir?: string,
+  opts?: {
+    repoRoot?: string;
+  },
+): string {
+  const raw = (envLogDir ?? '').trim();
+  const root = opts?.repoRoot ?? REPO_ROOT;
+  if (raw) {
+    return path.isAbsolute(raw) ? raw : path.resolve(root, raw);
+  }
+  return path.join(root, 'bridge', 'data', 'logs');
+}
+
+export function parseSessionCheckIntervalMin(
+  val: unknown,
+  fallback = DEFAULT_SESSION_CHECK_INTERVAL_MIN,
+): number {
+  if (val === undefined || val === null || typeof val === 'boolean') return fallback;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(MAX_SESSION_CHECK_INTERVAL_MIN, Math.max(MIN_SESSION_CHECK_INTERVAL_MIN, Math.round(n)));
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return fallback;
+    return Math.min(MAX_SESSION_CHECK_INTERVAL_MIN, Math.max(MIN_SESSION_CHECK_INTERVAL_MIN, Math.round(val)));
+  }
+  return fallback;
+}
 
 export function parseSttTimeoutMs(val: unknown, fallback = DEFAULT_STT_TIMEOUT_MS): number {
   if (val === undefined || val === null || typeof val === 'boolean') return fallback;
@@ -484,5 +584,32 @@ export function loadConfig(overrides: Partial<BridgeConfig> = {}): BridgeConfig 
       overrides.promptClientIdleAbortMs !== undefined
         ? parsePromptClientIdleAbortMs(overrides.promptClientIdleAbortMs, DEFAULT_PROMPT_CLIENT_IDLE_ABORT_MS)
         : parsePromptClientIdleAbortMs(process.env.PROMPT_CLIENT_IDLE_ABORT_MS, DEFAULT_PROMPT_CLIENT_IDLE_ABORT_MS),
+    bridgeLogDir: overrides.bridgeLogDir ?? resolveBridgeLogDir(process.env.BRIDGE_LOG_DIR),
+    bridgeLogFileEnabled:
+      overrides.bridgeLogFileEnabled ?? parseBool(process.env.BRIDGE_LOG_FILE_ENABLED, true),
+    sessionCheckIntervalMin:
+      overrides.sessionCheckIntervalMin !== undefined
+        ? parseSessionCheckIntervalMin(overrides.sessionCheckIntervalMin, DEFAULT_SESSION_CHECK_INTERVAL_MIN)
+        : parseSessionCheckIntervalMin(process.env.SESSION_CHECK_INTERVAL_MIN, DEFAULT_SESSION_CHECK_INTERVAL_MIN),
+    chromeLowMemory:
+      overrides.chromeLowMemory ?? parseBool(process.env.CHROME_LOW_MEMORY, DEFAULT_CHROME_LOW_MEMORY),
+    chromeMemLogMinutes:
+      overrides.chromeMemLogMinutes !== undefined
+        ? parseChromeMemLogMinutes(overrides.chromeMemLogMinutes, DEFAULT_CHROME_MEM_LOG_MINUTES)
+        : parseChromeMemLogMinutes(process.env.CHROME_MEM_LOG_MINUTES, DEFAULT_CHROME_MEM_LOG_MINUTES),
+    chromeIdleRestartMb:
+      overrides.chromeIdleRestartMb !== undefined
+        ? parseChromeIdleRestartMb(overrides.chromeIdleRestartMb, DEFAULT_CHROME_IDLE_RESTART_MB)
+        : parseChromeIdleRestartMb(process.env.CHROME_IDLE_RESTART_MB, DEFAULT_CHROME_IDLE_RESTART_MB),
+    chromeIdleRestartIdleMinutes:
+      overrides.chromeIdleRestartIdleMinutes !== undefined
+        ? parseChromeIdleRestartIdleMinutes(
+            overrides.chromeIdleRestartIdleMinutes,
+            DEFAULT_CHROME_IDLE_RESTART_IDLE_MINUTES,
+          )
+        : parseChromeIdleRestartIdleMinutes(
+            process.env.CHROME_IDLE_RESTART_IDLE_MINUTES,
+            DEFAULT_CHROME_IDLE_RESTART_IDLE_MINUTES,
+          ),
   };
 }

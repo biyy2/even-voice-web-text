@@ -290,6 +290,7 @@
   "hud.header.whisper.on": "Chuchot.: on",
   "hud.header.whisper.off": "Chuchot.: off",
   "settings.confirmBeforeSend.label": "Confirmer avant d'envoyer",
+  "settings.confirmAutoSeconds.label": "Délai d'envoi auto (sec)",
   "hud.confirm.header": "Envoyer? | Tap:OK | 2x:Annuler",
   "hud.confirm.yes": "Oui",
   "hud.confirm.no": "Non",
@@ -303,5 +304,8 @@
   "history.restored": "Entrée restaurée",
   "history.restoreFailed": "Échec de la restauration : {message}",
   "history.deleteConfirmTitle": "Supprimer définitivement",
-  "history.deleteConfirmPrompt": "Supprimer définitivement cette entrée ? Cette action est irréversible."
+  "history.deleteConfirmPrompt": "Supprimer définitivement cette entrée ? Cette action est irréversible.",
+  "settings.audioUploadFormat.label": "Format d'envoi audio",
+  "settings.audioUploadFormat.auto": "Auto (Opus, par défaut)",
+  "settings.audioUploadFormat.wav": "WAV (non compressé)"
 }

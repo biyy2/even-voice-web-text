@@ -1263,3 +1263,11 @@ body.mirror-open {
   flex-shrink: 0;
 }
 
+.confirm-auto-seconds-row {
+  margin-left: 22px;
+}
+
+.confirm-auto-seconds-row input:disabled {
+  opacity: 0.55;
+}
+

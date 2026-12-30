@@ -6,6 +6,31 @@ export const DEFAULT_CDP_READY_TIMEOUT_MS = 30_000;
 export const CDP_PROFILE_IN_USE_HINT =
   'Another Chrome may already be using this profile without --remote-debugging-port. Close that Chrome, pick a different BROWSER_PROFILE_DIR, or start Chrome manually with --remote-debugging-port and --remote-debugging-address=127.0.0.1.';
 
+export const CHROME_LOW_MEMORY_FLAGS: readonly string[] = [
+  '--disable-background-networking',
+  '--disable-component-update',
+  '--disable-sync',
+  '--disable-default-apps',
+  '--disable-extensions',
+  '--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication',
+  '--disable-breakpad',
+  '--disable-domain-reliability',
+  '--no-pings',
+  '--metrics-recording-only',
+  '--renderer-process-limit=3',
+];
+
+export const CHROME_ANTI_THROTTLING_FLAGS: readonly string[] = [
+  '--disable-background-timer-throttling',
+  '--disable-backgrounding-occluded-windows',
+  '--disable-renderer-backgrounding',
+];
+
+export const CHROME_EXTRA_LAUNCH_FLAGS: readonly string[] = [
+  ...CHROME_LOW_MEMORY_FLAGS,
+  ...CHROME_ANTI_THROTTLING_FLAGS,
+];
+
 export type SpawnFn = (
   command: string,
   args: readonly string[],
@@ -18,6 +43,7 @@ export interface ChromeCdpLaunchOptions {
   headless: boolean;
   chromePath?: string;
   readyTimeoutMs?: number;
+  lowMemory?: boolean;
 }
 
 export interface ChromeCdpDeps {
@@ -90,6 +116,7 @@ export function buildChromeLaunchArgs(opts: {
   userDataDir: string;
   headless: boolean;
   startUrl?: string;
+  lowMemory?: boolean;
 }): string[] {
   const args = [
     `--remote-debugging-port=${opts.debuggingPort}`,
@@ -100,6 +127,9 @@ export function buildChromeLaunchArgs(opts: {
   ];
   if (opts.headless) {
     args.push('--headless=new');
+  }
+  if (opts.lowMemory !== false) {
+    args.push(...CHROME_EXTRA_LAUNCH_FLAGS);
   }
   args.push(opts.startUrl ?? 'about:blank');
   return args;
@@ -193,6 +223,7 @@ export async function ensureNormalChromeCdp(
     debuggingPort: port,
     userDataDir: opts.userDataDir,
     headless: opts.headless,
+    lowMemory: opts.lowMemory,
   });
   spawnChromeDetached(executable, args, spawnFn, { headless: opts.headless });
   await waitForCdpReady(versionUrl, {

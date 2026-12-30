@@ -1,11 +1,24 @@
 import { printPairingBanner } from './auth-token.js';
 import { loadConfig } from './config.js';
-import { createLogger } from './logger.js';
+import { BridgeFileLogSink, createLogger, installConsoleLogMirror } from './logger.js';
 import { createBridgeServer } from './server.js';
+
+let activeFileLogSink: BridgeFileLogSink | null = null;
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const logger = createLogger();
+  const fileLogSink = config.bridgeLogFileEnabled ? new BridgeFileLogSink(config.bridgeLogDir) : null;
+  activeFileLogSink = fileLogSink;
+  let consoleMirror: ReturnType<typeof installConsoleLogMirror> | null = null;
+  if (fileLogSink) {
+    fileLogSink.startDailyCleanup();
+    consoleMirror = installConsoleLogMirror(fileLogSink);
+  }
+  const origLog = consoleMirror ? consoleMirror.origLog : (line: string) => console.log(line);
+  const logger = createLogger((line) => {
+    origLog(line);
+    fileLogSink?.writeLine(line);
+  });
   const handle = await createBridgeServer(config, logger);
 
   const effectiveUrl = process.env.PUBLIC_BRIDGE_URL?.trim()
@@ -20,10 +33,17 @@ async function main(): Promise<void> {
     whisper: handle.stt.available ? handle.stt.name : 'unavailable',
     keepSiteConnected: initialSettings.keepSiteConnected,
     hasLastUrl: Boolean(initialSettings.lastUrl),
+    logFileEnabled: Boolean(fileLogSink),
+    logDir: fileLogSink ? config.bridgeLogDir : null,
   });
 
   if (!config.suppressPairingBanner) {
-    await printPairingBanner(effectiveUrl, handle.token, handle.tokenSource);
+    fileLogSink?.setPaused(true);
+    try {
+      await printPairingBanner(effectiveUrl, handle.token, handle.tokenSource);
+    } finally {
+      fileLogSink?.setPaused(false);
+    }
   }
 
   let shuttingDown = false;
@@ -32,6 +52,9 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info('Shutting down bridge', { signal });
     await handle.close();
+    consoleMirror?.restore();
+    fileLogSink?.close();
+    activeFileLogSink = null;
     process.exit(0);
   }
 
@@ -41,5 +64,7 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error('Fatal bridge startup error:', err instanceof Error ? err.message : String(err));
+  activeFileLogSink?.close();
+  activeFileLogSink = null;
   process.exit(1);
 });

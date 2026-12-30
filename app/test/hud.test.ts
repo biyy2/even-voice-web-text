@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import {
   AudioInputSource,
+  AudioSpeakerRole,
   CreateStartUpPageContainer,
   OsEventTypeList,
   RebuildPageContainer,
@@ -357,7 +358,7 @@ describe('G2HudController immediate question and empty-speech handling', () => {
         audioPcm: new Uint8Array(3200),
         source: AudioInputSource.Glasses,
         direction: null,
-        speakerRole: 'unknown',
+        speakerRole: AudioSpeakerRole.Self,
       },
     } as unknown as EvenHubEvent);
     await harness.emit({ textEvent: { eventType: 0 } } as EvenHubEvent);
@@ -411,7 +412,7 @@ describe('G2HudController immediate question and empty-speech handling', () => {
         audioPcm: new Uint8Array(3200),
         source: AudioInputSource.Glasses,
         direction: null,
-        speakerRole: 'unknown',
+        speakerRole: AudioSpeakerRole.Self,
       },
     } as unknown as EvenHubEvent);
     await harness.emit({ textEvent: { eventType: 0 } } as EvenHubEvent);
@@ -443,7 +444,7 @@ describe('G2HudController tap-only listening and safety cap', () => {
         audioPcm: new Uint8Array(3200),
         source: AudioInputSource.Glasses,
         direction: null,
-        speakerRole: 'unknown',
+        speakerRole: AudioSpeakerRole.Self,
       },
     } as unknown as EvenHubEvent);
 
@@ -469,7 +470,7 @@ describe('G2HudController tap-only listening and safety cap', () => {
         audioPcm: new Uint8Array(3200),
         source: AudioInputSource.Glasses,
         direction: null,
-        speakerRole: 'unknown',
+        speakerRole: AudioSpeakerRole.Self,
       },
     } as unknown as EvenHubEvent);
 
@@ -1745,7 +1746,7 @@ describe('v0.2.0 follow-up: startup question screen and OS contextual menu', () 
     await harness.hud.refreshHeader();
     assert.equal(harness.getRebuildPageCount(), 2, 'must not rebuild while recording');
 
-    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400) } } as EvenHubEvent);
+    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400), speakerRole: AudioSpeakerRole.Self } } as EvenHubEvent);
     await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
     await harness.hud.refreshForHistoryScope();
     await harness.hud.refreshHeader();
@@ -1793,14 +1794,14 @@ describe('v0.2.0 follow-up: startup question screen and OS contextual menu', () 
 
     // First recording: boost OFF
     await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
-    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400) } } as EvenHubEvent);
+    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400), speakerRole: AudioSpeakerRole.Self } } as EvenHubEvent);
     await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
     await harness.settle();
 
     // Flip boost ON for second recording
     boost = true;
     await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
-    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400) } } as EvenHubEvent);
+    await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400), speakerRole: AudioSpeakerRole.Self } } as EvenHubEvent);
     await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
     await harness.settle();
 
@@ -1833,9 +1834,11 @@ describe('G2 Whisper mode controls, two-way sync, and reading-position preservat
       rememberToken: true,
       promptMode: 'concise' as const,
       whisperLang: 'en',
+      audioUploadFormat: 'auto' as const,
       quietVoiceBoost: false,
       quietVoiceStt: 'elevenlabs' as const,
       confirmBeforeSend: false,
+      confirmAutoSeconds: 3,
       historyLimit: 20,
       historyScope: 'all' as const,
     };
@@ -1884,7 +1887,7 @@ describe('G2 Whisper mode controls, two-way sync, and reading-position preservat
 
     const recordAndSend = async () => {
       await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
-      await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400) } } as EvenHubEvent);
+      await harness.emit({ audioEvent: { audioPcm: new Uint8Array(6400), speakerRole: AudioSpeakerRole.Self } } as EvenHubEvent);
       await harness.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } } as EvenHubEvent);
       await harness.settle();
     };

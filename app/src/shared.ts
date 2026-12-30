@@ -648,17 +648,23 @@ export function renderHudMenu(
 export interface HudConfirmViewState {
   transcript: string;
   selectedIndex: 0 | 1;
+  countdownSec?: number | null;
   sttDurationMs?: number | null;
   sttProvider?: string | null;
 }
 
 export function createHudConfirmState(
   transcript: string,
-  meta?: { sttDurationMs?: number | null; sttProvider?: string | null },
+  meta?: { countdownSec?: number | null; sttDurationMs?: number | null; sttProvider?: string | null },
 ): HudConfirmViewState {
+  const countdownSec =
+    typeof meta?.countdownSec === 'number' && Number.isFinite(meta.countdownSec) && meta.countdownSec > 0
+      ? Math.round(meta.countdownSec)
+      : null;
   return {
     transcript,
     selectedIndex: 0,
+    ...(countdownSec !== null ? { countdownSec } : {}),
     ...(meta?.sttDurationMs !== undefined ? { sttDurationMs: meta.sttDurationMs } : {}),
     ...(meta?.sttProvider !== undefined ? { sttProvider: meta.sttProvider } : {}),
   };
@@ -681,8 +687,13 @@ export function renderHudConfirmPrompt(
   const maxCols = opts?.maxCols ?? 42;
   const maxLines = Math.max(4, opts?.maxLines ?? 6);
   const header = truncateByDisplayWidth(t('hud.confirm.header', undefined, locale), maxCols);
+  const yesBase = t('hud.confirm.yes', undefined, locale);
+  const yesLabel =
+    typeof state.countdownSec === 'number' && state.countdownSec > 0
+      ? `${yesBase} (${state.countdownSec}s)`
+      : yesBase;
   const labels = [
-    t('hud.confirm.yes', undefined, locale),
+    yesLabel,
     t('hud.confirm.no', undefined, locale),
   ];
   const choiceRows = labels.map((label, i) => {
@@ -1635,6 +1646,9 @@ export function normalizeQuietVoiceBoost(value: unknown): boolean {
 }
 
 export const DEFAULT_CONFIRM_BEFORE_SEND = false;
+export const DEFAULT_CONFIRM_AUTO_SECONDS = 3;
+export const MIN_CONFIRM_AUTO_SECONDS = 0;
+export const MAX_CONFIRM_AUTO_SECONDS = 30;
 
 export function normalizeConfirmBeforeSend(value: unknown): boolean {
   if (typeof value === 'boolean') return value;
@@ -1644,6 +1658,22 @@ export function normalizeConfirmBeforeSend(value: unknown): boolean {
     if (lower === '0' || lower === 'false' || lower === 'no') return false;
   }
   return DEFAULT_CONFIRM_BEFORE_SEND;
+}
+
+export function normalizeConfirmAutoSeconds(value: unknown): number {
+  if (value === null || value === undefined || value === '') {
+    return DEFAULT_CONFIRM_AUTO_SECONDS;
+  }
+  const num =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim() !== ''
+        ? Number(value.trim())
+        : NaN;
+  if (!Number.isFinite(num)) {
+    return DEFAULT_CONFIRM_AUTO_SECONDS;
+  }
+  return Math.max(MIN_CONFIRM_AUTO_SECONDS, Math.min(MAX_CONFIRM_AUTO_SECONDS, Math.round(num)));
 }
 
 export type QuietVoiceStt = 'default' | 'local' | 'gemini' | 'openai' | 'groq' | 'elevenlabs' | 'clova';
@@ -1673,15 +1703,29 @@ export function quietVoiceSttParam(value: unknown): string | null {
   return v === 'default' ? null : v;
 }
 
+export type AudioUploadFormat = 'auto' | 'wav';
+export const DEFAULT_AUDIO_UPLOAD_FORMAT: AudioUploadFormat = 'auto';
+
+export function normalizeAudioUploadFormat(value: unknown): AudioUploadFormat {
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'wav') return 'wav';
+    if (lower === 'auto' || lower === 'opus') return 'auto';
+  }
+  return DEFAULT_AUDIO_UPLOAD_FORMAT;
+}
+
 export interface StoredConfig {
   bridgeUrl: string;
   token: string;
   rememberToken: boolean;
   promptMode: 'concise' | 'detailed';
   whisperLang: string;
+  audioUploadFormat: AudioUploadFormat;
   quietVoiceBoost: boolean;
   quietVoiceStt: QuietVoiceStt;
   confirmBeforeSend: boolean;
+  confirmAutoSeconds: number;
   historyLimit: number;
   historyScope: HistoryScope;
 }
@@ -1693,9 +1737,11 @@ export interface RawStoredConfig {
   micSource?: string;
   promptMode?: string;
   whisperLang?: string;
+  audioUploadFormat?: string;
   quietVoiceBoost?: string | boolean;
   quietVoiceStt?: string;
   confirmBeforeSend?: string | boolean;
+  confirmAutoSeconds?: string | number;
   historyLimit?: string | number;
   historyScope?: string;
 }
@@ -1708,9 +1754,11 @@ export function parseStoredConfig(raw: RawStoredConfig): StoredConfig {
     rememberToken,
     promptMode: raw.promptMode === 'detailed' ? 'detailed' : 'concise',
     whisperLang: raw.whisperLang || 'auto',
+    audioUploadFormat: normalizeAudioUploadFormat(raw.audioUploadFormat),
     quietVoiceBoost: normalizeQuietVoiceBoost(raw.quietVoiceBoost),
     quietVoiceStt: normalizeQuietVoiceStt(raw.quietVoiceStt),
     confirmBeforeSend: normalizeConfirmBeforeSend(raw.confirmBeforeSend),
+    confirmAutoSeconds: normalizeConfirmAutoSeconds(raw.confirmAutoSeconds),
     historyLimit: normalizeHistoryLimit(raw.historyLimit, DEFAULT_HISTORY_LIMIT),
     historyScope: normalizeHistoryScope(raw.historyScope),
   };
@@ -1753,6 +1801,13 @@ export interface ReplyStatusEventLike {
   ts: string;
   code?: string | null;
   transcript?: string | null;
+}
+
+export function isEmptySpeechMessage(message?: string | null, code?: string | null): boolean {
+  if (code === 'empty_speech') return true;
+  const trimmed = (message ?? '').trim();
+  if (!trimmed) return false;
+  return /no speech|filtered empty|empty or non-speech|empty transcript/i.test(trimmed);
 }
 
 export function resolveBridgeErrorMessage(
@@ -2363,7 +2418,11 @@ export function applyStatusEvent(
         shouldClearForNewChat: true,
       };
     }
-    if (ev.message === 'No speech detected' && state.status === 'progress' && state.origin === 'sse') {
+    if (
+      isEmptySpeechMessage(ev.message, ev.code) &&
+      (state.status === 'progress' || state.status === 'sending') &&
+      state.origin === 'sse'
+    ) {
       return {
         state: {
           ...base,
@@ -3326,7 +3385,8 @@ export function getCurrentHudHistoryScreen(
   return renderHudHistoryList(state, opts);
 }
 
-export const DEFAULT_PREVIEW_SYNC_INTERVAL_MS = 2500;
+export const DEFAULT_PREVIEW_SYNC_INTERVAL_MS = 700;
+export const DEFAULT_PREVIEW_POST_COMPLETION_MS = 2000;
 
 export type PreviewFetchResult<TImage> =
   | { changed: false; etag: string | null }
@@ -3335,12 +3395,17 @@ export type PreviewFetchResult<TImage> =
 export interface PreviewSyncTimerApi {
   setInterval(fn: () => void, ms: number): unknown;
   clearInterval(handle: unknown): void;
+  setTimeout?(fn: () => void, ms: number): unknown;
+  clearTimeout?(handle: unknown): void;
+  now?(): number;
 }
 
 export interface PreviewSyncOptions<TImage> {
   intervalMs?: number;
+  postCompletionMs?: number;
   isConnected: () => boolean;
   isVisible: () => boolean;
+  shouldPoll?: () => boolean;
   shouldDeferAutoUpdate?: () => boolean;
   fetchScreenshot: (ifNoneMatch: string | null) => Promise<PreviewFetchResult<TImage>>;
   applyImage: (image: TImage, etag: string | null, manual: boolean) => Promise<boolean> | boolean;
@@ -3352,12 +3417,20 @@ export interface PreviewSyncOptions<TImage> {
 const defaultPreviewTimers: PreviewSyncTimerApi = {
   setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
   clearInterval: (handle) => globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>),
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>),
+  now: () => Date.now(),
 };
 
 export class PreviewSyncController<TImage> {
   private readonly intervalMs: number;
+  private readonly postCompletionMs: number;
   private readonly timers: PreviewSyncTimerApi;
   private timer: unknown = null;
+  private tailTimer: unknown = null;
+  private promptActive = false;
+  private tailUntil: number | null = null;
+  private hasFetchedWhileVisible = false;
   private inFlight = false;
   private queuedRefresh = false;
   private queuedManual = false;
@@ -3367,11 +3440,26 @@ export class PreviewSyncController<TImage> {
 
   constructor(private readonly opts: PreviewSyncOptions<TImage>) {
     this.intervalMs = opts.intervalMs ?? DEFAULT_PREVIEW_SYNC_INTERVAL_MS;
+    this.postCompletionMs = opts.postCompletionMs ?? DEFAULT_PREVIEW_POST_COMPLETION_MS;
     this.timers = opts.timers ?? defaultPreviewTimers;
+  }
+
+  private now(): number {
+    return this.timers.now ? this.timers.now() : Date.now();
+  }
+
+  private isPeriodicPollingDesired(): boolean {
+    if (this.promptActive) return true;
+    if (this.tailUntil !== null && this.now() < this.tailUntil) return true;
+    return this.opts.shouldPoll ? this.opts.shouldPoll() : false;
   }
 
   isPolling(): boolean {
     return this.timer !== null;
+  }
+
+  isPromptPollingActive(): boolean {
+    return this.promptActive;
   }
 
   isInFlight(): boolean {
@@ -3387,13 +3475,61 @@ export class PreviewSyncController<TImage> {
       this.stop();
       return;
     }
-    const wasPolling = this.timer !== null;
-    if (!wasPolling) {
-      this.startTimer();
+    const wantPoll = this.isPeriodicPollingDesired();
+    if (wantPoll) {
+      if (this.timer === null) {
+        this.startTimer();
+      }
+      if (!this.promptActive && this.tailUntil !== null) {
+        this.scheduleTailTimer();
+      }
+    } else {
+      this.stopTimerOnly();
     }
-    if (refreshImmediately || !wasPolling) {
+    if (refreshImmediately || !this.hasFetchedWhileVisible) {
+      this.hasFetchedWhileVisible = true;
       this.triggerAutoRefresh();
     }
+  }
+
+  beginPromptPolling(): void {
+    this.promptActive = true;
+    this.clearTailTimer();
+    this.tailUntil = null;
+    if (this.opts.isConnected() && this.opts.isVisible()) {
+      if (this.timer === null) {
+        this.startTimer();
+      }
+      if (!this.hasFetchedWhileVisible) {
+        this.hasFetchedWhileVisible = true;
+        this.triggerAutoRefresh();
+      }
+    }
+  }
+
+  completePromptPolling(): void {
+    this.promptActive = false;
+    this.clearTailTimer();
+    this.tailUntil = this.postCompletionMs > 0 ? this.now() + this.postCompletionMs : null;
+    if (this.opts.isConnected() && this.opts.isVisible()) {
+      this.hasFetchedWhileVisible = true;
+      void this.refreshAfterAction();
+      if (this.isPeriodicPollingDesired()) {
+        if (this.timer === null) {
+          this.startTimer();
+        }
+        this.scheduleTailTimer();
+      } else {
+        this.stopTimerOnly();
+      }
+    }
+  }
+
+  cancelPromptPolling(): void {
+    this.promptActive = false;
+    this.clearTailTimer();
+    this.tailUntil = null;
+    this.stopTimerOnly();
   }
 
   handleVisibilityChange(): void {
@@ -3403,6 +3539,10 @@ export class PreviewSyncController<TImage> {
   tick(): void {
     if (!this.opts.isConnected() || !this.opts.isVisible()) {
       this.stop();
+      return;
+    }
+    if (!this.isPeriodicPollingDesired()) {
+      this.stopTimerOnly();
       return;
     }
     if (this.inFlight || this.opts.shouldDeferAutoUpdate?.()) {
@@ -3418,6 +3558,7 @@ export class PreviewSyncController<TImage> {
     if (this.opts.shouldDeferAutoUpdate?.()) {
       return Promise.resolve();
     }
+    this.hasFetchedWhileVisible = true;
     if (this.inFlight) {
       this.queuedRefresh = true;
       return Promise.resolve();
@@ -3427,6 +3568,7 @@ export class PreviewSyncController<TImage> {
   }
 
   refreshManual(): Promise<void> {
+    this.hasFetchedWhileVisible = true;
     if (this.inFlight) {
       this.queuedRefresh = true;
       this.queuedManual = true;
@@ -3445,12 +3587,56 @@ export class PreviewSyncController<TImage> {
   }
 
   stop(): void {
+    this.stopTimerOnly();
+    this.clearTailTimer();
+    this.hasFetchedWhileVisible = false;
+    this.queuedRefresh = false;
+    this.queuedManual = false;
+  }
+
+  private stopTimerOnly(): void {
     if (this.timer !== null) {
       this.timers.clearInterval(this.timer);
       this.timer = null;
     }
-    this.queuedRefresh = false;
-    this.queuedManual = false;
+  }
+
+  private clearTailTimer(): void {
+    if (this.tailTimer !== null) {
+      if (this.timers.clearTimeout) {
+        this.timers.clearTimeout(this.tailTimer);
+      } else {
+        globalThis.clearTimeout(this.tailTimer as ReturnType<typeof globalThis.setTimeout>);
+      }
+      this.tailTimer = null;
+    }
+  }
+
+  private scheduleTailTimer(): void {
+    this.clearTailTimer();
+    if (this.promptActive || this.tailUntil === null) return;
+    const remaining = this.tailUntil - this.now();
+    if (remaining <= 0) {
+      this.tailUntil = null;
+      if (!this.isPeriodicPollingDesired()) {
+        this.stopTimerOnly();
+      }
+      return;
+    }
+    const onTailEnd = () => {
+      this.tailTimer = null;
+      this.tailUntil = null;
+      if (!this.isPeriodicPollingDesired()) {
+        this.stopTimerOnly();
+      }
+    };
+    if (this.timers.setTimeout) {
+      this.tailTimer = this.timers.setTimeout(onTailEnd, remaining);
+    } else {
+      const handle = globalThis.setTimeout(onTailEnd, remaining);
+      (handle as { unref?: () => void }).unref?.();
+      this.tailTimer = handle;
+    }
   }
 
   private startTimer(): void {
@@ -3461,12 +3647,11 @@ export class PreviewSyncController<TImage> {
   }
 
   private restartTimerIfActive(): void {
-    if (this.timer !== null) {
-      this.timers.clearInterval(this.timer);
-      this.timer = null;
+    if (this.opts.isConnected() && this.opts.isVisible() && this.isPeriodicPollingDesired()) {
+      this.stopTimerOnly();
       this.startTimer();
-    } else if (this.opts.isConnected() && this.opts.isVisible()) {
-      this.startTimer();
+    } else {
+      this.stopTimerOnly();
     }
   }
 
@@ -3922,4 +4107,143 @@ export function dispatchMirrorTap<TRemote, TPick>(args: {
     return { kind: 'pick', result: onPickElement(coords.x, coords.y, pickerState.target) };
   }
   return { kind: 'remote', result: onRemoteClick(coords.x, coords.y) };
+}
+
+export type NormalizedSpeakerRole = 'self' | 'other' | 'unknown';
+export type SpeakerFilterMode = 'filtered' | 'unfiltered';
+export const SELF_SPEAKER_FILTER_THRESHOLD = 0.6;
+
+export interface BufferedSpeakerFrame {
+  role: NormalizedSpeakerRole;
+  pcm: Uint8Array;
+}
+
+export interface SpeakerDiagnostics {
+  self: number;
+  other: number;
+  unknown: number;
+  directions: Record<string, number>;
+}
+
+export const MAX_SPEAKER_DIRECTION_BUCKETS = 32;
+
+export function normalizeSpeakerRole(raw: unknown): NormalizedSpeakerRole {
+  if (typeof raw !== 'string') return 'unknown';
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'self') return 'self';
+  if (normalized === 'other') return 'other';
+  return 'unknown';
+}
+
+export function createSpeakerDiagnostics(): SpeakerDiagnostics {
+  return { self: 0, other: 0, unknown: 0, directions: {} };
+}
+
+export function resolveSpeakerFilterMode(diag: SpeakerDiagnostics): SpeakerFilterMode {
+  const total = diag.self + diag.other + diag.unknown;
+  if (total <= 0) return 'unfiltered';
+  return diag.self * 10 >= total * 6 ? 'filtered' : 'unfiltered';
+}
+
+export function selectSpeakerFilteredPcm(
+  frames: readonly BufferedSpeakerFrame[],
+  diag: SpeakerDiagnostics,
+): { mode: SpeakerFilterMode; pcm: Uint8Array } {
+  const mode = resolveSpeakerFilterMode(diag);
+  const selected =
+    mode === 'filtered'
+      ? frames.filter((f) => f.role === 'self').map((f) => f.pcm)
+      : frames.map((f) => f.pcm);
+  return { mode, pcm: concatPcmChunks(selected) };
+}
+
+export function recordSpeakerAudioFrame(
+  diag: SpeakerDiagnostics,
+  frame: { speakerRole?: unknown; direction?: unknown },
+): NormalizedSpeakerRole {
+  const role = normalizeSpeakerRole(frame.speakerRole);
+  diag[role] += 1;
+  if (typeof frame.direction === 'number' && Number.isFinite(frame.direction)) {
+    const key = String(frame.direction);
+    if (Object.prototype.hasOwnProperty.call(diag.directions, key)) {
+      diag.directions[key] += 1;
+    } else {
+      let numericKeys = 0;
+      for (const existing of Object.keys(diag.directions)) {
+        if (existing !== 'null' && existing !== 'overflow') numericKeys += 1;
+      }
+      if (numericKeys < MAX_SPEAKER_DIRECTION_BUCKETS) {
+        diag.directions[key] = 1;
+      } else {
+        diag.directions.overflow = (diag.directions.overflow ?? 0) + 1;
+      }
+    }
+  } else {
+    diag.directions.null = (diag.directions.null ?? 0) + 1;
+  }
+  return role;
+}
+
+export function formatSpeakerDiagParam(diag: SpeakerDiagnostics, mode?: SpeakerFilterMode): string {
+  const numericEntries: Array<[string, number]> = [];
+  let overflowCount = 0;
+  let nullCount = 0;
+  for (const [k, v] of Object.entries(diag.directions)) {
+    if (!Number.isInteger(v) || v <= 0) continue;
+    if (k === 'overflow') {
+      overflowCount = v;
+    } else if (k === 'null') {
+      nullCount = v;
+    } else {
+      numericEntries.push([k, v]);
+    }
+  }
+  numericEntries.sort((a, b) => Number(a[0]) - Number(b[0]));
+  const parts = numericEntries.map(([k, v]) => `${k}=${v}`);
+  if (overflowCount > 0) parts.push(`overflow=${overflowCount}`);
+  if (nullCount > 0) parts.push(`null=${nullCount}`);
+  const dirPart = parts.length > 0 ? parts.join(',') : 'none';
+  const base = `self:${diag.self},other:${diag.other},unknown:${diag.unknown};dir:${dirPart}`;
+  return mode ? `${base};mode:${mode}` : base;
+}
+
+export interface VoiceTimingMetrics {
+  recMs: number;
+  stopToUploadMs: number;
+  encodeMs?: number | null;
+  uploadMs: number;
+  respToDisplayMs: number;
+  confirmWaitMs?: number | null;
+  fmt?: 'opus' | 'wav';
+  bytes?: number | null;
+  pcm?: number | null;
+}
+
+function clampMs(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+export function formatVoiceTimingMessage(metrics: VoiceTimingMetrics): string {
+  let msg =
+    `rec=${clampMs(metrics.recMs)}` +
+    ` stop_to_upload=${clampMs(metrics.stopToUploadMs)}`;
+  if (typeof metrics.encodeMs === 'number' && Number.isFinite(metrics.encodeMs)) {
+    msg += ` encode=${clampMs(metrics.encodeMs)}`;
+  }
+  msg +=
+    ` upload=${clampMs(metrics.uploadMs)}` +
+    ` resp_to_display=${clampMs(metrics.respToDisplayMs)}`;
+  if (typeof metrics.confirmWaitMs === 'number' && Number.isFinite(metrics.confirmWaitMs)) {
+    msg += ` confirm_wait=${clampMs(metrics.confirmWaitMs)}`;
+  }
+  if (metrics.fmt === 'opus' || metrics.fmt === 'wav') {
+    msg += ` fmt=${metrics.fmt}`;
+  }
+  if (typeof metrics.bytes === 'number' && Number.isFinite(metrics.bytes)) {
+    msg += ` bytes=${clampMs(metrics.bytes)}`;
+  }
+  if (typeof metrics.pcm === 'number' && Number.isFinite(metrics.pcm)) {
+    msg += ` pcm=${clampMs(metrics.pcm)}`;
+  }
+  return msg;
 }

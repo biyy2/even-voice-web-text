@@ -290,6 +290,7 @@
   "hud.header.whisper.on": "轻声: 开",
   "hud.header.whisper.off": "轻声: 关",
   "settings.confirmBeforeSend.label": "发送问题前确认",
+  "settings.confirmAutoSeconds.label": "自动发送等待时间(秒)",
   "hud.confirm.header": "发送? | 点击:选择 | 双击:取消",
   "hud.confirm.yes": "是",
   "hud.confirm.no": "否",
@@ -303,5 +304,8 @@
   "history.restored": "已恢复条目",
   "history.restoreFailed": "恢复失败: {message}",
   "history.deleteConfirmTitle": "永久删除记录",
-  "history.deleteConfirmPrompt": "要永久删除此记录吗？此操作无法撤销。"
+  "history.deleteConfirmPrompt": "要永久删除此记录吗？此操作无法撤销。",
+  "settings.audioUploadFormat.label": "音频上传格式",
+  "settings.audioUploadFormat.auto": "自动 (Opus，默认)",
+  "settings.audioUploadFormat.wav": "WAV (不压缩)"
 }

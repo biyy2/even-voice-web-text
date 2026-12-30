@@ -49,9 +49,9 @@ describe('i18n catalogs integrity', () => {
   const enCatalog = CATALOGS.en;
   const enKeys = Object.keys(enCatalog).sort() as TranslationKey[];
 
-  it('keeps all 8 locales aligned with en.json (305 keys, no empty values, matching placeholders)', () => {
+  it('keeps all 8 locales aligned with en.json (309 keys, no empty values, matching placeholders)', () => {
     assert.equal(SUPPORTED_LOCALES.length, 8);
-    assert.equal(enKeys.length, 305);
+    assert.equal(enKeys.length, 309);
     assert.equal('settings.language.label' in enCatalog, false);
     assert.equal('settings.language.auto' in enCatalog, false);
     assert.equal('action.refreshPreview' in enCatalog, false);
@@ -153,6 +153,7 @@ describe('i18n catalogs integrity', () => {
 
     const confirmKeys: TranslationKey[] = [
       'settings.confirmBeforeSend.label',
+      'settings.confirmAutoSeconds.label',
       'hud.confirm.header',
       'hud.confirm.yes',
       'hud.confirm.no',
@@ -164,6 +165,7 @@ describe('i18n catalogs integrity', () => {
       assert.equal(key in enCatalog, true, `Missing confirm key in en.json: ${key}`);
     }
     assert.equal(CATALOGS.ko['settings.confirmBeforeSend.label'], '질문 보내기 전 확인');
+    assert.equal(CATALOGS.ko['settings.confirmAutoSeconds.label'], '자동 전송 대기 시간(초)');
     assert.equal(CATALOGS.ko['hud.confirm.yes'], '예');
     assert.equal(CATALOGS.ko['hud.confirm.no'], '아니오');
 
@@ -183,6 +185,18 @@ describe('i18n catalogs integrity', () => {
     assert.equal(CATALOGS.ko['hud.history.hiddenNotice'], '숨김 처리됨');
     assert.equal(CATALOGS.ko['history.hiddenBadge'], '숨김');
     assert.equal(CATALOGS.ko['history.restore'], '복원');
+
+    const audioFormatKeys: TranslationKey[] = [
+      'settings.audioUploadFormat.label',
+      'settings.audioUploadFormat.auto',
+      'settings.audioUploadFormat.wav',
+    ];
+    for (const key of audioFormatKeys) {
+      assert.equal(key in enCatalog, true, `Missing audioUploadFormat key in en.json: ${key}`);
+    }
+    assert.equal(CATALOGS.ko['settings.audioUploadFormat.label'], '음성 전송 형식');
+    assert.equal(CATALOGS.ko['settings.audioUploadFormat.auto'], '자동 (Opus, 기본)');
+    assert.equal(CATALOGS.ko['settings.audioUploadFormat.wav'], 'WAV (압축 안 함)');
 
     const multilineHudKeys: TranslationKey[] = [
       'hud.error.micOpenFailed',

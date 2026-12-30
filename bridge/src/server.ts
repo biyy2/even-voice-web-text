@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { AudioDecodeError, decodeUploadedAudioToWav } from './audio-decode.js';
 import { extractBearerFromHeader, loadOrCreatePairingToken, verifyBearerToken, type PairingTokenResult } from './auth-token.js';
 import { BookmarkStore, type Bookmark } from './bookmarks.js';
 import {
@@ -17,6 +18,13 @@ import {
   type BridgePhase,
   type BrowserSessionSnapshot,
 } from './browser.js';
+import { parseCdpPort, usesCdpConnection, usesManagedChromeCdp } from './chrome-cdp.js';
+import {
+  ChromeMemoryMonitor,
+  measureChromeMemory,
+  type ChromeMemoryMeasureFn,
+  type ChromeMemoryMonitorClock,
+} from './chrome-mem.js';
 import { parseHistoryLimit, type BridgeConfig, type SttProvider } from './config.js';
 import { HistoryStore, normalizeSiteKey } from './history.js';
 import { KeepAliveScheduler, sanitizeKeepAliveError, type KeepAliveClock } from './keepalive.js';
@@ -33,6 +41,7 @@ import {
 } from './profiles.js';
 import { PromptProgressTracker } from './prompt-progress.js';
 import { processQuietVoiceWav } from './quiet-voice.js';
+import { SessionMonitor, type SessionMonitorClock } from './session-monitor.js';
 import {
   SettingsStore,
   SettingsValidationError,
@@ -60,7 +69,7 @@ import {
   paginateForHud,
   tryNormalizeRestorableUrl,
 } from './text.js';
-import { analyzeWavPcm, ensureWavBuffer } from './wav.js';
+import { analyzeWavPcm } from './wav.js';
 
 interface RateLimitEntry {
   count: number;
@@ -69,6 +78,9 @@ interface RateLimitEntry {
 
 export interface BridgeServerOptions {
   keepAliveClock?: KeepAliveClock;
+  sessionCheckClock?: SessionMonitorClock;
+  chromeMemClock?: ChromeMemoryMonitorClock;
+  chromeMemMeasure?: ChromeMemoryMeasureFn;
   sttFetch?: typeof fetch;
   navigationTimeoutMs?: number;
   sseDisconnectGraceMs?: number;
@@ -123,6 +135,8 @@ export interface BridgeServerHandle {
   browser: BrowserController;
   stt: SttAdapter;
   keepAlive: KeepAliveScheduler;
+  sessionMonitor: SessionMonitor;
+  chromeMemoryMonitor: ChromeMemoryMonitor;
   settings: SettingsStore;
   reloadProfiles(): SiteProfile[];
   getProfiles(): SiteProfile[];
@@ -134,6 +148,17 @@ const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB for audio uploads
 const AUTH_WINDOW_MS = 60_000;
 const MAX_AUTH_FAILURES_PER_WINDOW = 20;
 
+export function isQuietPollingRequest(method: string | undefined, pathname: string): boolean {
+  if ((method || '').toUpperCase() !== 'GET') return false;
+  return (
+    pathname === '/api/screenshot' ||
+    pathname === '/api/browser/screenshot' ||
+    pathname === '/api/status' ||
+    pathname === '/api/events' ||
+    pathname.startsWith('/api/events/')
+  );
+}
+
 function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): void {
   const origin = req.headers.origin;
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
@@ -141,7 +166,7 @@ function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): vo
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Authorization, Content-Type, If-None-Match, X-Evwt-Lang, X-Evwt-Mode, X-Evwt-Profile, X-Evwt-Session, X-Evwt-Boost',
+    'Authorization, Content-Type, If-None-Match, X-Evwt-Lang, X-Evwt-Mode, X-Evwt-Profile, X-Evwt-Session, X-Evwt-Boost, X-Evwt-Spk, X-Evwt-Audio-Format, X-Evwt-Audio-Fallback',
   );
   res.setHeader('Access-Control-Expose-Headers', 'ETag');
   res.setHeader('Access-Control-Max-Age', '86400');
@@ -181,11 +206,15 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(body);
 }
 
-function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
+function readRawBodyTimed(req: http.IncomingMessage): Promise<{ buffer: Buffer; uploadRecvMs: number }> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let firstByteAt: number | null = null;
     req.on('data', (chunk: Buffer) => {
+      if (firstByteAt === null) {
+        firstByteAt = performance.now();
+      }
       total += chunk.byteLength;
       if (total > MAX_BODY_BYTES) {
         reject(new Error('Request body too large'));
@@ -194,9 +223,16 @@ function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('end', () => {
+      const uploadRecvMs = firstByteAt !== null ? Math.max(0, Math.round(performance.now() - firstByteAt)) : 0;
+      resolve({ buffer: Buffer.concat(chunks), uploadRecvMs });
+    });
     req.on('error', reject);
   });
+}
+
+function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
+  return readRawBodyTimed(req).then((res) => res.buffer);
 }
 
 async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
@@ -265,6 +301,63 @@ export type VoiceSttChoice =
   | { kind: 'none' }
   | { kind: 'override'; provider: SttProvider }
   | { kind: 'invalid' };
+
+export function sanitizeSingleLineLogValue(raw: string, maxLen = 256): string {
+  return raw
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/ {2,}/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+const SPEAKER_DIAG_RE =
+  /^self:(\d+),other:(\d+),unknown:(\d+)(?:;dir:([A-Za-z0-9.,=_-]*))?(?:;mode:(filtered|unfiltered))?$/;
+const SPEAKER_DIR_ENTRY_RE = /^(-?\d+(?:\.\d+)?|null|overflow)=(\d+)$/;
+
+export function formatSpeakerLogLine(rawSpk: string, opts?: { reason?: string }): string | null {
+  const cleaned = sanitizeSingleLineLogValue(rawSpk, 256);
+  if (!cleaned) return null;
+  const match = SPEAKER_DIAG_RE.exec(cleaned);
+  if (match) {
+    const selfCount = Number.parseInt(match[1]!, 10);
+    const otherCount = Number.parseInt(match[2]!, 10);
+    const unknownCount = Number.parseInt(match[3]!, 10);
+    const dirRaw = match[4] ?? '';
+    const mode = match[5] ?? null;
+    let dirFormatted = '{}';
+    if (dirRaw && dirRaw !== 'none') {
+      const pairs: string[] = [];
+      for (const entry of dirRaw.split(',').slice(0, 32)) {
+        const entryMatch = SPEAKER_DIR_ENTRY_RE.exec(entry);
+        if (entryMatch) {
+          pairs.push(`${entryMatch[1]}:${entryMatch[2]}`);
+        }
+      }
+      dirFormatted = `{${pairs.join(', ')}}`;
+    }
+    let line = `[speaker] self=${selfCount} other=${otherCount} unknown=${unknownCount} dir=${dirFormatted}`;
+    if (mode) {
+      line += ` mode=${mode}`;
+    }
+    if (opts?.reason === 'zero_self_frames' || (selfCount === 0 && !mode)) {
+      line += ' (0 self frames)';
+    } else if (opts?.reason === 'short_audio') {
+      line += ' (short audio, skipped STT)';
+    }
+    return line;
+  }
+  let line = `[speaker] ${cleaned}`;
+  if (opts?.reason === 'zero_self_frames' && !line.includes('0 self frames')) {
+    line += ' (0 self frames)';
+  }
+  return line;
+}
+
+export function formatTimingLogLine(rawTiming: string): string | null {
+  const cleaned = sanitizeSingleLineLogValue(rawTiming, 256);
+  if (!cleaned) return null;
+  return `[timing] ${cleaned}`;
+}
 
 /** Per-request whisper-mode STT override. Only applies when boost is enabled and boostStt is present. */
 export function resolveVoiceSttOverride(boostEnabled: boolean, raw: string | null | undefined): VoiceSttChoice {
@@ -387,6 +480,7 @@ export async function createBridgeServer(
   const promptClientIdleAbortMs = opts?.promptClientIdleAbortMs ?? config.promptClientIdleAbortMs;
   const promptCancelWaitMs = opts?.promptCancelWaitMs ?? 3_000;
   let activeBrowserOps = 0;
+  let idleRestartInFlight = false;
   let keepAliveInFlight: Promise<string> | null = null;
   let lastSttDurationMs: number | null = null;
   let lastSttProvider: SttProvider | null = null;
@@ -396,8 +490,11 @@ export async function createBridgeServer(
   let latestNavId = 0;
   let inFlightNavOp: { url: string; navId: number; promise: Promise<NavigateResult> } | null = null;
   let startupRestorePromise: Promise<void> | null = null;
+  const sessionClockNow = () => (opts?.sessionCheckClock ? opts.sessionCheckClock.now() : Date.now());
+  const bridgeStartedAt = sessionClockNow();
+  let lastSuccessfulPromptAt: number | null = null;
 
-  const isUserBusy = () => promptBusy || activeBrowserOps > 0 || browser.hasAnyBusySession();
+  const isUserBusy = () => promptBusy || activeBrowserOps > 0 || idleRestartInFlight || browser.hasAnyBusySession();
   const clearSseDisconnectGraceTimer = () => {
     if (sseDisconnectGraceTimer !== null) {
       clearTimeout(sseDisconnectGraceTimer);
@@ -781,6 +878,83 @@ export async function createBridgeServer(
     opts?.keepAliveClock,
   );
 
+  const sessionMonitor = new SessionMonitor(config.sessionCheckIntervalMin, {
+    isBusy: () => isUserBusy() || Boolean(keepAliveInFlight) || closing,
+    checkReadiness: async () => {
+      if (!browser.isRunning()) {
+        return {
+          checked: false,
+          ready: false,
+          reason: 'browser-not-running',
+          site: 'unknown',
+          profile: 'unknown',
+          url: '',
+          sessionId: null,
+        };
+      }
+      const info = await resolveActiveProfile();
+      const readiness = await browser.checkPageReadiness(info.profile, info.sessionId);
+      return {
+        checked: readiness.checked,
+        ready: readiness.ready,
+        reason: readiness.reason,
+        site: info.profileDisplay || info.profile.name,
+        profile: info.profile.name,
+        url: readiness.url || info.url,
+        sessionId: readiness.sessionId ?? info.sessionId,
+      };
+    },
+    getCookies: (url, sessionId) => browser.getCookiesForUrl(url, sessionId),
+    getLastSuccessfulPromptAt: () => lastSuccessfulPromptAt,
+    getLastNavigationAt: () => browser.getLastNavigationAt(),
+    bridgeStartedAt,
+    logger,
+    clock: opts?.sessionCheckClock,
+  });
+
+  const cdpMode = usesCdpConnection(config.browserMode);
+  const managedChromeCdp = usesManagedChromeCdp(config.browserMode);
+  const chromeMemoryMonitor = new ChromeMemoryMonitor(
+    {
+      logIntervalMin: cdpMode ? config.chromeMemLogMinutes : 0,
+      idleRestartMb: managedChromeCdp ? config.chromeIdleRestartMb : 0,
+      idleRestartMinIdleMin: config.chromeIdleRestartIdleMinutes,
+    },
+    {
+      measure:
+        opts?.chromeMemMeasure ??
+        (() =>
+          measureChromeMemory({
+            profileDir: managedChromeCdp ? config.browserProfileDir : undefined,
+            debuggingPort: cdpMode ? parseCdpPort(config.cdpUrl) : undefined,
+          })),
+      logger,
+      clock: opts?.chromeMemClock,
+      isBusy: () => isUserBusy() || Boolean(keepAliveInFlight) || Boolean(inFlightNavOp) || closing,
+      getLastActivityAt: () =>
+        Math.max(
+          bridgeStartedAt,
+          keepAlive.getStatus().lastActivityAt,
+          lastSuccessfulPromptAt ?? 0,
+          browser.getLastNavigationAt() ?? 0,
+        ),
+      triggerRestart: async () => {
+        if (isUserBusy() || Boolean(keepAliveInFlight) || Boolean(inFlightNavOp) || closing) {
+          return { restarted: false, reason: 'busy' };
+        }
+        idleRestartInFlight = true;
+        try {
+          return await browser.gracefulRestartChromeCdp({
+            shouldAbort: () =>
+              promptBusy || activeBrowserOps > 0 || Boolean(keepAliveInFlight) || Boolean(inFlightNavOp) || closing,
+          });
+        } finally {
+          idleRestartInFlight = false;
+        }
+      },
+    },
+  );
+
   function isRateLimited(ip: string): boolean {
     const entry = authFailures.get(ip);
     if (!entry) return false;
@@ -999,6 +1173,15 @@ export async function createBridgeServer(
         currentAuth = auth;
       }
       if (auth.required) {
+        await sessionMonitor
+          .reportPromptNotReady({
+            site: resolveDisplayLabel(profile, info.url, info.requestedUrl),
+            profile: profile.name,
+            url: info.url,
+            sessionId: targetSessionId ?? null,
+            reason: auth.kind === 'captcha' ? 'captcha_required' : 'login_required',
+          })
+          .catch(() => {});
         promptProgress.finish(progressReqId, { phase: 'auth_required', clearText: true });
         progressFinished = true;
         if (isRunCurrent(run)) {
@@ -1035,7 +1218,15 @@ export async function createBridgeServer(
           if (!isRunCurrent(run)) return;
           promptProgress.updatePartial(progressReqId, partialText);
         },
-        { presubmitDeadline, presubmitTimeoutMs, signal },
+        {
+          presubmitDeadline,
+          presubmitTimeoutMs,
+          signal,
+          onProgressText: (progressText) => {
+            if (!isRunCurrent(run)) return;
+            promptProgress.updateProgress(progressReqId, progressText);
+          },
+        },
       );
       assertCurrent();
       const cleaned = cleanAnswerText(rawReply);
@@ -1051,6 +1242,12 @@ export async function createBridgeServer(
         answer: cleaned.text,
         pages,
         sources: cleaned.sources,
+      });
+      lastSuccessfulPromptAt = sessionClockNow();
+      sessionMonitor.recordPromptSuccess({
+        site: siteLabel,
+        profile: profile.name,
+        sessionId: pageInfo.sessionId,
       });
       promptProgress.finish(progressReqId, { phase: 'done', finalText: cleaned.text });
       progressFinished = true;
@@ -1096,7 +1293,28 @@ export async function createBridgeServer(
 
     // Never log request bodies for auth/submit or remote/type (may contain passwords/OTP)
     const isSensitiveBodyRoute = pathname === '/api/auth/submit' || pathname === '/api/remote/type';
-    if (!isSensitiveBodyRoute && pathname !== '/api/health') {
+    const isQuietPollingRoute = isQuietPollingRequest(req.method, pathname);
+    let quietPollingFailureLogged = false;
+    const logQuietPollingFailure = (status?: number, error?: string) => {
+      if (!isQuietPollingRoute || quietPollingFailureLogged) return;
+      quietPollingFailureLogged = true;
+      logger.debug('HTTP request', {
+        method: req.method,
+        path: pathname,
+        ...(typeof status === 'number' ? { status } : {}),
+        ...(error ? { error } : {}),
+      });
+    };
+    if (isQuietPollingRoute) {
+      res.on('finish', () => {
+        const status = res.statusCode;
+        const isSuccess = (status >= 200 && status < 300) || status === 304;
+        if (!isSuccess) {
+          logQuietPollingFailure(status);
+        }
+      });
+    }
+    if (!isSensitiveBodyRoute && pathname !== '/api/health' && !isQuietPollingRoute) {
       logger.debug('HTTP request', { method: req.method, path: pathname });
     }
 
@@ -1627,6 +1845,74 @@ export async function createBridgeServer(
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/client-log') {
+        const raw = await readRawBody(req);
+        if (raw.byteLength > 4096) {
+          sendJson(res, 413, { error: 'Log payload too large' });
+          return;
+        }
+        let body: Record<string, unknown>;
+        try {
+          const parsed = raw.byteLength === 0 ? {} : JSON.parse(raw.toString('utf8'));
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        if (typeof body.spk === 'string') {
+          const reason =
+            typeof body.reason === 'string' ? sanitizeSingleLineLogValue(body.reason, 48) : undefined;
+          const line = formatSpeakerLogLine(body.spk, { reason });
+          if (!line) {
+            sendJson(res, 400, { error: 'Invalid spk payload' });
+            return;
+          }
+          logger.info(line);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (typeof body.timing === 'string') {
+          const line = formatTimingLogLine(body.timing);
+          if (!line) {
+            sendJson(res, 400, { error: 'Invalid timing payload' });
+            return;
+          }
+          logger.info(line);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (typeof body.message === 'string') {
+          const rawTag =
+            typeof body.tag === 'string'
+              ? sanitizeSingleLineLogValue(body.tag, 32).replace(/[^A-Za-z0-9_-]/g, '')
+              : '';
+          if (rawTag === 'timing') {
+            const line = formatTimingLogLine(body.message);
+            if (!line) {
+              sendJson(res, 400, { error: 'message is required' });
+              return;
+            }
+            logger.info(line);
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          const msg = sanitizeSingleLineLogValue(body.message, 256);
+          if (!msg) {
+            sendJson(res, 400, { error: 'message is required' });
+            return;
+          }
+          logger.info(`[${rawTag || 'client'}] ${msg}`);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        sendJson(res, 400, { error: 'spk, timing, or message is required' });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/voice-prompt') {
         const earlyBoost = resolveVoiceBoost(
           reqUrl.searchParams.get('boost'),
@@ -1640,6 +1926,18 @@ export async function createBridgeServer(
             code: 'invalid_boost_stt',
           });
           return;
+        }
+        const rawSpk =
+          reqUrl.searchParams.get('spk') ||
+          (typeof req.headers['x-evwt-spk'] === 'string'
+            ? req.headers['x-evwt-spk']
+            : Array.isArray(req.headers['x-evwt-spk'])
+              ? req.headers['x-evwt-spk'][0]
+              : '') ||
+          '';
+        if (rawSpk) {
+          const spkLine = formatSpeakerLogLine(rawSpk);
+          if (spkLine) logger.info(spkLine);
         }
         const overrideProvider = sttChoice.kind === 'override' ? sttChoice.provider : undefined;
         const activeStt = resolveActiveStt(overrideProvider);
@@ -1664,9 +1962,43 @@ export async function createBridgeServer(
         const voiceProgressReqId = run.progressReqId;
         let handedOffToPipeline = false;
         try {
-          const rawAudio = await readRawBody(req);
+          const { buffer: rawAudio, uploadRecvMs } = await readRawBodyTimed(req);
           const contentType = String(req.headers['content-type'] || '');
-          const wavBuf = ensureWavBuffer(rawAudio, contentType);
+          const rawReqFmt = String(
+            req.headers['x-evwt-audio-format'] || reqUrl.searchParams.get('audioFormat') || '',
+          )
+            .trim()
+            .toLowerCase();
+          const requestedFormat =
+            rawReqFmt === 'auto' || rawReqFmt === 'opus'
+              ? 'auto'
+              : rawReqFmt === 'wav'
+                ? 'wav'
+                : 'unspecified';
+          const rawFallback = String(req.headers['x-evwt-audio-fallback'] || '').trim().toLowerCase();
+          const appFallback = rawFallback === '1' || rawFallback === 'true';
+
+          let decodedAudio: Awaited<ReturnType<typeof decodeUploadedAudioToWav>>;
+          try {
+            decodedAudio = await decodeUploadedAudioToWav(rawAudio, contentType);
+          } catch (err) {
+            if (err instanceof AudioDecodeError) {
+              logger.warn('[voice-upload] decode failed', {
+                requested: requestedFormat,
+                fallback: appFallback,
+                bytes: rawAudio.byteLength,
+                uploadRecvMs,
+                error: err.message,
+              });
+              sendJson(res, 400, { error: err.message, code: err.code });
+              return;
+            }
+            throw err;
+          }
+          const wavBuf = decodedAudio.wavBuf;
+          logger.info(
+            `[voice-upload] fmt=${decodedAudio.format} requested=${requestedFormat} fallback=${appFallback} bytes=${decodedAudio.uploadedBytes} pcm=${decodedAudio.pcmBytes} upload_recv=${uploadRecvMs} decode=${decodedAudio.decodeMs}`,
+          );
           const requestedLang =
             reqUrl.searchParams.get('lang') || String(req.headers['x-evwt-lang'] || '') || '';
           const savedLang = settings.get().whisperLang;
@@ -1773,7 +2105,7 @@ export async function createBridgeServer(
               sttDurationMs,
               reason: sanitized.reason ?? 'empty',
             });
-            emitPhase('idle', 'No speech detected');
+            emitPhase('idle', 'No speech detected', { code: 'empty_speech' });
             sendJson(res, 400, {
               error: 'No speech detected in audio',
               code: 'empty_speech',
@@ -2228,12 +2560,14 @@ export async function createBridgeServer(
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       if (err instanceof SessionNotFoundError) {
+        logQuietPollingFailure(404, err.message);
         if (!res.headersSent) {
           sendJson(res, 404, { error: err.message });
         }
         return;
       }
       if (err instanceof PromptCancelledError || err instanceof SttAbortedError) {
+        logQuietPollingFailure(409, 'Prompt cancelled');
         logger.debug('Prompt cancelled', { path: pathname });
         if (!activePrompt) {
           emitPhase('error', 'Prompt cancelled', { code: 'prompt_cancelled' });
@@ -2244,6 +2578,7 @@ export async function createBridgeServer(
         return;
       }
       if (err instanceof SttNoResponseError) {
+        logQuietPollingFailure(err.httpStatus, err.message);
         const sttProvider = settings.get().sttProvider;
         logger.error('STT provider did not respond', {
           path: pathname,
@@ -2258,6 +2593,19 @@ export async function createBridgeServer(
         return;
       }
       if (err instanceof PromptTimeoutError) {
+        logQuietPollingFailure(err.httpStatus, err.message);
+        if (err.stage === 'presubmit') {
+          const info = await resolveActiveProfile().catch(() => null);
+          await sessionMonitor
+            .reportPromptNotReady({
+              site: info?.profileDisplay || info?.profile.name || 'unknown',
+              profile: info?.profile.name || 'unknown',
+              url: info?.url || '',
+              sessionId: info?.sessionId ?? null,
+              reason: err.message,
+            })
+            .catch(() => {});
+        }
         logger.error('API request timed out', { path: pathname, stage: err.stage, code: err.code, error: err.message });
         emitPhase('error', err.message);
         if (!res.headersSent) {
@@ -2266,6 +2614,17 @@ export async function createBridgeServer(
         return;
       }
       if (err instanceof PromptPageNotReadyError) {
+        logQuietPollingFailure(err.httpStatus, err.message);
+        const info = await resolveActiveProfile().catch(() => null);
+        await sessionMonitor
+          .reportPromptNotReady({
+            site: info?.profileDisplay || info?.profile.name || 'unknown',
+            profile: info?.profile.name || 'unknown',
+            url: info?.url || '',
+            sessionId: info?.sessionId ?? null,
+            reason: err.message,
+          })
+          .catch(() => {});
         logger.error('API request failed: page not ready', { path: pathname, code: err.code, error: err.message });
         emitPhase('error', err.message);
         if (!res.headersSent) {
@@ -2274,6 +2633,7 @@ export async function createBridgeServer(
         return;
       }
       if (err instanceof PromptSubmitFailedError) {
+        logQuietPollingFailure(err.httpStatus, err.message);
         logger.error('API request failed: prompt submit failed', {
           path: pathname,
           code: err.code,
@@ -2286,6 +2646,7 @@ export async function createBridgeServer(
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      logQuietPollingFailure(500, isSensitiveBodyRoute ? 'request failed' : msg);
       if (!isSensitiveBodyRoute) {
         logger.error('API request failed', { path: pathname, error: msg });
       } else {
@@ -2324,6 +2685,8 @@ export async function createBridgeServer(
   authTimer.unref();
 
   keepAlive.start();
+  sessionMonitor.start();
+  chromeMemoryMonitor.start();
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -2375,6 +2738,8 @@ export async function createBridgeServer(
     browser,
     stt: localStt,
     keepAlive,
+    sessionMonitor,
+    chromeMemoryMonitor,
     settings,
     reloadProfiles,
     getProfiles: () => profiles,
@@ -2384,6 +2749,8 @@ export async function createBridgeServer(
       clearSseDisconnectGraceTimer();
       await abortActivePrompt('server_close', { waitMs: 500 });
       keepAlive.stop();
+      sessionMonitor.stop();
+      chromeMemoryMonitor.stop();
       clearInterval(authTimer);
       for (const client of sseClients) {
         try {

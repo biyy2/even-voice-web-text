@@ -45,6 +45,7 @@ import {
   DEFAULT_KEEP_SITE_CONNECTED,
   DEFAULT_MIRROR_ZOOM_VIEW,
   DEFAULT_OPENAI_STT_MODEL,
+  DEFAULT_PREVIEW_POST_COMPLETION_MS,
   DEFAULT_PREVIEW_SYNC_INTERVAL_MS,
   DEFAULT_STT_PROVIDER,
   dispatchMirrorTap,
@@ -62,12 +63,15 @@ import {
   getWebViewHistoryItems,
   GROQ_STT_MODELS,
   isBlankBrowserUrl,
+  isEmptySpeechMessage,
   isMirrorPickerActive,
   mapZoomedTapToViewportCoords,
   markTypedPromptAuthRequired,
   MAX_HISTORY_LIMIT,
   MirrorZoomGesture,
+  normalizeAudioUploadFormat,
   normalizeClovaInvokeUrlForInput,
+  normalizeConfirmAutoSeconds,
   normalizeHistoryLimit,
   normalizeHistoryScope,
   normalizeKeepAliveSettings,
@@ -104,6 +108,7 @@ import {
   truncatePickPreview,
   updateConciseSuffixForLanguage,
   updateConciseSuffixFromInput,
+  type AudioUploadFormat,
   type ConciseSuffixUiState,
   type ElementPickTarget,
   type HistoryScope,
@@ -209,6 +214,8 @@ export class PhoneControlUi {
   private whisperLangSaveSeq = 0;
   private pendingConfirmationTranscript: string | null = null;
   private pendingConfirmationBusy = false;
+  private pendingConfirmationCountdownSec: number | null = null;
+  private lastHudVoiceOutcomeAt = -Infinity;
   private webViewPollTimer: number | null = null;
   private webViewPollToken = 0;
   private webViewPollInFlight = false;
@@ -228,6 +235,7 @@ export class PhoneControlUi {
     this.conciseSuffixState = resolveConciseSuffixUiState('', this.cfg.whisperLang);
     this.previewSync = new PreviewSyncController<Blob>({
       intervalMs: DEFAULT_PREVIEW_SYNC_INTERVAL_MS,
+      postCompletionMs: DEFAULT_PREVIEW_POST_COMPLETION_MS,
       isConnected: () => this.connected,
       isVisible: () => !this.fullscreenOpen && document.visibilityState !== 'hidden',
       shouldDeferAutoUpdate: () => this.isAuthInteracting(),
@@ -247,7 +255,8 @@ export class PhoneControlUi {
       },
     });
     this.fullscreenSync = new PreviewSyncController<Blob>({
-      intervalMs: 750,
+      intervalMs: DEFAULT_PREVIEW_SYNC_INTERVAL_MS,
+      postCompletionMs: DEFAULT_PREVIEW_POST_COMPLETION_MS,
       isConnected: () => this.connected,
       isVisible: () => this.fullscreenOpen && document.visibilityState !== 'hidden',
       fetchScreenshot: async (etag) => {
@@ -338,6 +347,21 @@ export class PhoneControlUi {
     return this.fullscreenOpen ? this.fullscreenSync : this.previewSync;
   }
 
+  private beginMirrorPromptPolling(): void {
+    this.previewSync.beginPromptPolling();
+    this.fullscreenSync.beginPromptPolling();
+  }
+
+  private completeMirrorPromptPolling(): void {
+    this.previewSync.completePromptPolling();
+    this.fullscreenSync.completePromptPolling();
+  }
+
+  private cancelMirrorPromptPolling(): void {
+    this.previewSync.cancelPromptPolling();
+    this.fullscreenSync.cancelPromptPolling();
+  }
+
   getSiteLabel(): string {
     return (
       resolveDisplaySiteLabel({
@@ -367,6 +391,10 @@ export class PhoneControlUi {
     return this.cfg.whisperLang;
   }
 
+  getAudioUploadFormat(): AudioUploadFormat {
+    return this.cfg.audioUploadFormat;
+  }
+
   getQuietVoiceStt(): string {
     return this.cfg.quietVoiceStt;
   }
@@ -377,6 +405,61 @@ export class PhoneControlUi {
 
   getConfirmBeforeSend(): boolean {
     return this.cfg.confirmBeforeSend;
+  }
+
+  getConfirmAutoSeconds(): number {
+    return this.cfg.confirmAutoSeconds;
+  }
+
+  setPendingConfirmationCountdown(countdownSec: number | null): void {
+    const next =
+      typeof countdownSec === 'number' && Number.isFinite(countdownSec) && countdownSec > 0
+        ? Math.round(countdownSec)
+        : null;
+    if (this.pendingConfirmationCountdownSec === next) return;
+    this.pendingConfirmationCountdownSec = next;
+    this.renderReplyCard();
+  }
+
+  handleHudVoiceOutcome(outcome: { kind: 'empty_speech' | 'error'; message: string }): void {
+    this.lastHudVoiceOutcomeAt = Date.now();
+    this.stopWebViewProgressPoller();
+    this.cancelMirrorPromptPolling();
+    if (outcome.kind === 'empty_speech') {
+      this.setStatusMessage(outcome.message);
+      if (this.replyState.status === 'progress' || this.replyState.status === 'sending') {
+        this.replyMutationSeq += 1;
+        this.replyState = {
+          ...this.replyState,
+          status: 'empty',
+          statusLabel: t('reply.status.ready'),
+          statusDetail: outcome.message,
+          awaitingSseDone: false,
+          pendingSseDoneHistory: false,
+          sseSeenSending: false,
+        };
+        this.renderReplyCard();
+      }
+      return;
+    }
+    this.setStatusMessage(t('status.errorWithMessage', { message: outcome.message }));
+    if (
+      this.replyState.status === 'progress' ||
+      this.replyState.status === 'sending' ||
+      this.replyState.status === 'empty'
+    ) {
+      this.replyMutationSeq += 1;
+      this.replyState = {
+        ...this.replyState,
+        status: 'error',
+        statusLabel: t('reply.status.error'),
+        statusDetail: outcome.message,
+        awaitingSseDone: false,
+        pendingSseDoneHistory: false,
+        sseSeenSending: false,
+      };
+      this.renderReplyCard();
+    }
   }
 
   setPendingConfirmation(
@@ -407,7 +490,9 @@ export class PhoneControlUi {
     const prevTranscript = this.pendingConfirmationTranscript;
     this.pendingConfirmationTranscript = null;
     this.pendingConfirmationBusy = false;
+    this.pendingConfirmationCountdownSec = null;
     if (reason === 'confirmed' && prevTranscript) {
+      this.beginMirrorPromptPolling();
       this.replyMutationSeq += 1;
       this.replyState = {
         ...this.replyState,
@@ -446,7 +531,7 @@ export class PhoneControlUi {
 
   handleConfirmedHudReply(_res: PromptResult): void {
     void this.refreshHistory('sse_done');
-    void this.activeMirrorSync().refreshAfterAction();
+    this.completeMirrorPromptPolling();
   }
 
   toggleQuietVoiceBoostFromHud(): Promise<boolean> {
@@ -808,6 +893,13 @@ export class PhoneControlUi {
               </select>
             </label>
             <label>
+              <span data-i18n="settings.audioUploadFormat.label">${esc(t('settings.audioUploadFormat.label'))}</span>
+              <select id="set-audio-upload-format">
+                <option value="auto" data-i18n="settings.audioUploadFormat.auto" ${this.cfg.audioUploadFormat === 'auto' ? 'selected' : ''}>${esc(t('settings.audioUploadFormat.auto'))}</option>
+                <option value="wav" data-i18n="settings.audioUploadFormat.wav" ${this.cfg.audioUploadFormat === 'wav' ? 'selected' : ''}>${esc(t('settings.audioUploadFormat.wav'))}</option>
+              </select>
+            </label>
+            <label>
               <span data-i18n="settings.historyLimit.label">${esc(t('settings.historyLimit.label'))}</span>
               <select id="set-history-limit">
                 <option value="10">10</option>
@@ -851,6 +943,10 @@ export class PhoneControlUi {
             <label class="checkbox-row">
               <input id="set-confirm-before-send" type="checkbox" ${this.cfg.confirmBeforeSend ? 'checked' : ''} />
               <span data-i18n="settings.confirmBeforeSend.label">${esc(t('settings.confirmBeforeSend.label'))}</span>
+            </label>
+            <label id="set-confirm-auto-seconds-wrap" class="confirm-auto-seconds-row">
+              <span data-i18n="settings.confirmAutoSeconds.label">${esc(t('settings.confirmAutoSeconds.label'))}</span>
+              <input id="set-confirm-auto-seconds" type="number" min="0" max="30" step="1" value="${this.cfg.confirmAutoSeconds}" ${this.cfg.confirmBeforeSend ? '' : 'disabled'} />
             </label>
             <div class="quiet-voice-block">
               <label class="checkbox-row">
@@ -1208,6 +1304,10 @@ export class PhoneControlUi {
     const modeSel = this.root.querySelector<HTMLSelectElement>('#set-mode');
     if (modeSel && !this.promptModeSync.isDirty()) modeSel.value = this.cfg.promptMode;
     this.applyWhisperLangControl(this.cfg.whisperLang, { preserveFocused: true });
+    const audioFmtSel = this.root.querySelector<HTMLSelectElement>('#set-audio-upload-format');
+    if (audioFmtSel && document.activeElement !== audioFmtSel) {
+      audioFmtSel.value = this.cfg.audioUploadFormat;
+    }
     this.applyHistoryLimitControl(this.cfg.historyLimit);
     const scopeSel = this.root.querySelector<HTMLSelectElement>('#set-history-scope');
     if (scopeSel && document.activeElement !== scopeSel) {
@@ -1216,6 +1316,13 @@ export class PhoneControlUi {
     const confirmBeforeSendCb = this.root.querySelector<HTMLInputElement>('#set-confirm-before-send');
     if (confirmBeforeSendCb && document.activeElement !== confirmBeforeSendCb) {
       confirmBeforeSendCb.checked = this.cfg.confirmBeforeSend;
+    }
+    const confirmAutoInput = this.root.querySelector<HTMLInputElement>('#set-confirm-auto-seconds');
+    if (confirmAutoInput) {
+      if (document.activeElement !== confirmAutoInput) {
+        confirmAutoInput.value = String(this.cfg.confirmAutoSeconds);
+      }
+      confirmAutoInput.disabled = !this.cfg.confirmBeforeSend;
     }
     const quietVoiceCb = this.root.querySelector<HTMLInputElement>('#set-quiet-voice-boost');
     if (quietVoiceCb && document.activeElement !== quietVoiceCb) {
@@ -1665,7 +1772,10 @@ export class PhoneControlUi {
       reader.readAsDataURL(file);
     });
 
-    this.el<HTMLButtonElement>('btn-refresh-status').addEventListener('click', () => void this.refreshStatus());
+    this.el<HTMLButtonElement>('btn-refresh-status').addEventListener('click', () => {
+      void this.refreshStatus();
+      void this.activeMirrorSync().refreshManual();
+    });
     this.el<HTMLButtonElement>('btn-fullscreen').addEventListener('click', () => this.openFullscreenMirror());
     this.el<HTMLButtonElement>('btn-pick-answer').addEventListener('click', () => this.togglePicker('response'));
     this.el<HTMLButtonElement>('btn-pick-input').addEventListener('click', () => this.togglePicker('input'));
@@ -1679,6 +1789,14 @@ export class PhoneControlUi {
     this.el<HTMLButtonElement>('btn-fs-picker-panel-cancel').addEventListener('click', () => this.cancelPicker());
     this.el<HTMLButtonElement>('btn-fs-picker-retry').addEventListener('click', () => this.retryPicker());
     this.el<HTMLButtonElement>('btn-fs-picker-save').addEventListener('click', () => void this.savePickedElement());
+    const previewWrap = this.el<HTMLImageElement>('preview-img').parentElement;
+    if (previewWrap) {
+      previewWrap.addEventListener('click', (e) => {
+        if (e.target === previewWrap && !isMirrorPickerActive(this.pickerState)) {
+          void this.previewSync.refreshManual();
+        }
+      });
+    }
     this.el<HTMLImageElement>('preview-img').addEventListener('click', (e) => {
       if (!isMirrorPickerActive(this.pickerState)) {
         this.openFullscreenMirror();
@@ -1826,6 +1944,7 @@ export class PhoneControlUi {
       const knownIds = this.history.map((it) => it.id);
       this.replyState = beginTypedPrompt(this.replyState, text, reqSeq, knownIds);
       this.renderReplyCard();
+      this.beginMirrorPromptPolling();
       if (this.hud) {
         void this.hud.beginExternalPromptWaiting(text).catch(() => {});
       } else {
@@ -1837,6 +1956,7 @@ export class PhoneControlUi {
         .then(async (res) => {
           this.stopWebViewProgressPoller();
           if (res.authRequired) {
+            this.cancelMirrorPromptPolling();
             this.replyMutationSeq += 1;
             this.replyState = markTypedPromptAuthRequired(this.replyState, reqSeq, res.auth?.kind ?? null);
             this.renderReplyCard();
@@ -1848,7 +1968,7 @@ export class PhoneControlUi {
           this.replyMutationSeq += 1;
           this.replyState = completeTypedPrompt(this.replyState, reqSeq, res, Date.now());
           this.renderReplyCard();
-          void this.activeMirrorSync().refreshAfterAction();
+          this.completeMirrorPromptPolling();
           if (input.value.trim() === text) {
             input.value = '';
           }
@@ -1867,6 +1987,7 @@ export class PhoneControlUi {
         })
         .catch((err) => {
           this.stopWebViewProgressPoller();
+          this.cancelMirrorPromptPolling();
           this.replyMutationSeq += 1;
           const rawMsg = err instanceof Error ? err.message : String(err);
           const msg =
@@ -1916,11 +2037,26 @@ export class PhoneControlUi {
 
     this.el<HTMLInputElement>('set-confirm-before-send').addEventListener('change', (e) => {
       this.cfg.confirmBeforeSend = (e.target as HTMLInputElement).checked;
+      const autoInput = this.root.querySelector<HTMLInputElement>('#set-confirm-auto-seconds');
+      if (autoInput) autoInput.disabled = !this.cfg.confirmBeforeSend;
+      void this.storage.saveConfig(this.cfg);
+    });
+
+    this.el<HTMLInputElement>('set-confirm-auto-seconds').addEventListener('change', (e) => {
+      const input = e.target as HTMLInputElement;
+      const next = normalizeConfirmAutoSeconds(input.value);
+      this.cfg.confirmAutoSeconds = next;
+      input.value = String(next);
       void this.storage.saveConfig(this.cfg);
     });
 
     this.el<HTMLInputElement>('set-quiet-voice-boost').addEventListener('change', (e) => {
       void this.quietVoiceSync.setFromWebView((e.target as HTMLInputElement).checked);
+    });
+
+    this.el<HTMLSelectElement>('set-audio-upload-format').addEventListener('change', (e) => {
+      this.cfg.audioUploadFormat = normalizeAudioUploadFormat((e.target as HTMLSelectElement).value);
+      void this.storage.saveConfig(this.cfg);
     });
 
     this.el<HTMLSelectElement>('set-quiet-voice-stt').addEventListener('change', (e) => {
@@ -2187,6 +2323,9 @@ export class PhoneControlUi {
       const nextMode = normalizePromptMode(this.el<HTMLSelectElement>('set-mode').value);
       this.cfg.promptMode = nextMode;
       this.cfg.whisperLang = this.el<HTMLSelectElement>('set-lang').value.trim() || 'auto';
+      this.cfg.audioUploadFormat = normalizeAudioUploadFormat(
+        this.el<HTMLSelectElement>('set-audio-upload-format').value,
+      );
       const langSaveSeq = ++this.whisperLangSaveSeq;
       const historyLimit = normalizeHistoryLimit(
         this.el<HTMLSelectElement>('set-history-limit').value,
@@ -2198,6 +2337,10 @@ export class PhoneControlUi {
       const prevQuietVoiceBoost = this.cfg.quietVoiceBoost;
       this.cfg.quietVoiceBoost = this.el<HTMLInputElement>('set-quiet-voice-boost').checked;
       this.cfg.confirmBeforeSend = this.el<HTMLInputElement>('set-confirm-before-send').checked;
+      const confirmAutoInput = this.el<HTMLInputElement>('set-confirm-auto-seconds');
+      this.cfg.confirmAutoSeconds = normalizeConfirmAutoSeconds(confirmAutoInput.value);
+      confirmAutoInput.value = String(this.cfg.confirmAutoSeconds);
+      confirmAutoInput.disabled = !this.cfg.confirmBeforeSend;
       if (prevQuietVoiceBoost !== this.cfg.quietVoiceBoost) {
         void this.hud?.refreshForQuietVoiceBoost().catch(() => {});
       }
@@ -2407,6 +2550,8 @@ export class PhoneControlUi {
       this.hud?.dispose();
       this.stopWebViewProgressPoller();
       this.clearSseRetryTimer();
+      this.previewSync.cancelPromptPolling();
+      this.fullscreenSync.cancelPromptPolling();
       this.previewSync.stop();
       this.fullscreenSync.stop();
       if (this.tapMarkerTimer !== null) {
@@ -2579,6 +2724,9 @@ export class PhoneControlUi {
       this.unsubscribeSse = this.api.subscribeEvents(
         (ev) => {
           this.clearSseRetryTimer();
+          if (ev.phase === 'transcribing' && Date.now() - this.lastHudVoiceOutcomeAt < 2000) {
+            return;
+          }
           const prevPhase = this.lastSsePhase;
           this.lastSsePhase = ev.phase;
           if (!this.connected) {
@@ -2586,9 +2734,13 @@ export class PhoneControlUi {
             this.syncControls();
             this.activeMirrorSync().sync(true);
           }
-          this.setStatusMessage(
-            ev.phase === 'error' ? resolveBridgeErrorMessage(ev.code, ev.message) : ev.message,
-          );
+          const statusMsg =
+            ev.phase === 'error'
+              ? resolveBridgeErrorMessage(ev.code, ev.message)
+              : ev.phase === 'idle' && isEmptySpeechMessage(ev.message, ev.code)
+                ? t('reply.detail.noSpeechDetected')
+                : ev.message;
+          this.setStatusMessage(statusMsg);
         if (typeof ev.sttDurationMs === 'number' && Number.isFinite(ev.sttDurationMs) && ev.sttDurationMs >= 0) {
           this.recordSttTiming(ev.sttDurationMs, ev.sttProvider ?? this.sttProvider);
         }
@@ -2644,8 +2796,17 @@ export class PhoneControlUi {
         if (next.shouldFetchHistory) {
           void this.refreshHistory('sse_done');
         }
-        if (ev.phase === 'done') {
-          void this.activeMirrorSync().refreshAfterAction();
+        if (ev.phase === 'sending' || ev.phase === 'waiting' || ev.phase === 'streaming') {
+          this.beginMirrorPromptPolling();
+        } else if (ev.phase === 'done') {
+          this.completeMirrorPromptPolling();
+        } else if (
+          ev.phase === 'error' ||
+          ev.phase === 'auth_required' ||
+          ev.phase === 'idle' ||
+          ev.phase === 'navigating'
+        ) {
+          this.cancelMirrorPromptPolling();
         }
         if (ev.phase === 'auth_required') {
           void this.refreshAuth();
@@ -2666,7 +2827,7 @@ export class PhoneControlUi {
           this.replyMutationSeq += 1;
           this.replyState = next;
           this.renderReplyCard();
-          void this.activeMirrorSync().refreshAfterAction();
+          this.completeMirrorPromptPolling();
         }
       },
       (sessionsEv) => {
@@ -2746,6 +2907,9 @@ export class PhoneControlUi {
       if (!sessionStateStale && this.getSiteLabel() !== prevSiteLabel) {
         void this.hud?.refreshHeader().catch(() => {});
         void this.hud?.refreshForHistoryScope().catch(() => {});
+      }
+      if (st.phase === 'sending' || st.phase === 'waiting' || st.phase === 'streaming') {
+        this.beginMirrorPromptPolling();
       }
       this.activeMirrorSync().sync(false);
       if (st.authRequired) {
@@ -3894,6 +4058,13 @@ export class PhoneControlUi {
     }
     const confirmYesBtn = this.root.querySelector<HTMLButtonElement>('#btn-confirm-send-yes');
     if (confirmYesBtn) {
+      const yesLabel =
+        confirmActive &&
+        this.pendingConfirmationCountdownSec !== null &&
+        this.pendingConfirmationCountdownSec > 0
+          ? `${t('hud.confirm.yes')} (${this.pendingConfirmationCountdownSec}s)`
+          : t('hud.confirm.yes');
+      this.setTextIfChanged(confirmYesBtn, yesLabel);
       const disabled = !confirmActive || this.pendingConfirmationBusy;
       if (confirmYesBtn.disabled !== disabled) confirmYesBtn.disabled = disabled;
     }

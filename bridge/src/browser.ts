@@ -1,9 +1,13 @@
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'patchright';
 import {
+  cdpJsonVersionUrl,
   ensureNormalChromeCdp,
   needsStandbyBlankPage,
+  probeCdpVersion,
   usesCdpConnection,
+  usesManagedChromeCdp,
 } from './chrome-cdp.js';
+import type { ChromeIdleRestartResult } from './chrome-mem.js';
 import {
   isCloudflareChallengePage,
   isCloudflareChallengeTitle,
@@ -25,6 +29,7 @@ import {
   INSPECT_ACTIVE_ELEMENT_FN,
   PICK_ELEMENT_FN,
   POLL_REPLY_FN,
+  PROBE_INPUT_READY_FN,
   REMOTE_INSERT_TEXT_FN,
   SCAN_AUTH_FN,
   TAKE_SNAPSHOT_FN,
@@ -39,7 +44,8 @@ import {
 import { sanitizeKeepAliveError } from './keepalive.js';
 import type { Logger } from './logger.js';
 import { extractDisplayHostname, type SiteProfile } from './profiles.js';
-import { isBlankOrInternalUrl, normalizeUrl } from './text.js';
+import { extractSafeCookies, type SafeCookieExpiry } from './session-monitor.js';
+import { isBlankOrInternalUrl, normalizeUrl, tryNormalizeRestorableUrl } from './text.js';
 
 export type BridgePhase =
   | 'idle'
@@ -636,6 +642,7 @@ export class BrowserController {
   private cdpCheckNeeded = false;
   private wakeMonitorTimer: ReturnType<typeof setInterval> | null = null;
   private lastWakeCheckAt = 0;
+  private lastNavigationAt: number | null = null;
   private lastActiveUrlBeforeDisconnect: string | null = null;
   private readonly disconnectedSessionUrls = new Map<string, string>();
 
@@ -1034,6 +1041,7 @@ export class BrowserController {
               userDataDir: this.config.browserProfileDir,
               headless: this.config.headless,
               chromePath: this.config.chromePath || undefined,
+              lowMemory: this.config.chromeLowMemory,
             });
             this.logger.info('Normal Chrome CDP ready', {
               cdpUrl: safeUrl,
@@ -1203,6 +1211,10 @@ export class BrowserController {
     } catch {
       return '';
     }
+  }
+
+  getLastNavigationAt(): number | null {
+    return this.lastNavigationAt;
   }
 
   getPendingNavigationUrl(sessionId?: string | null): string | null {
@@ -1494,6 +1506,7 @@ export class BrowserController {
   ): Promise<{ url: string; title: string; sessionId: string }> {
     session.requestedUrl = url;
     await session.page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.navigationTimeoutMs });
+    this.lastNavigationAt = this.clock.now();
     await session.page.waitForTimeout(300);
     let title = '';
     try {
@@ -2951,6 +2964,7 @@ export class BrowserController {
       if (profile.newChat) {
         if (/^https?:\/\//i.test(profile.newChat)) {
           await page.goto(profile.newChat, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          this.lastNavigationAt = this.clock.now();
           const verified = await this.pollFreshConversation(page, profile, beforeState, this.newChatVerifyTimeoutMs);
           const warning = verified ? null : 'Could not verify a fresh conversation after navigating to new chat URL';
           this.logger.info('New chat URL navigation completed', {
@@ -3025,9 +3039,11 @@ export class BrowserController {
       let method: 'fallback-goto' | 'fallback-reload';
       if (fallbackUrl) {
         await page.goto(fallbackUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        this.lastNavigationAt = this.clock.now();
         method = 'fallback-goto';
       } else {
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+        this.lastNavigationAt = this.clock.now();
         method = 'fallback-reload';
       }
       const verified = await this.pollFreshConversation(page, profile, beforeState, this.newChatVerifyTimeoutMs);
@@ -3133,7 +3149,205 @@ export class BrowserController {
         throw new Error('Browser not ready');
       }
       await session.page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      this.lastNavigationAt = this.clock.now();
     });
+  }
+
+  /**
+   * Cheap read-only readiness check with NO screenshot, navigation, reload, focus, or typing.
+   * Mirrors the auth + prompt-input detection used by sendPromptAndWait.
+   */
+  async checkPageReadiness(
+    profile: SiteProfile,
+    sessionId?: string | null,
+  ): Promise<{
+    checked: boolean;
+    ready: boolean;
+    reason: string;
+    url: string;
+    sessionId: string | null;
+    authKind: AuthState['kind'];
+  }> {
+    if (!this.isRunning(sessionId)) {
+      return {
+        checked: false,
+        ready: false,
+        reason: 'browser-not-running',
+        url: '',
+        sessionId: null,
+        authKind: null,
+      };
+    }
+    let session: InternalSession | null;
+    try {
+      session = this.resolveSession(sessionId);
+    } catch {
+      session = null;
+    }
+    if (!session || session.page.isClosed()) {
+      return {
+        checked: false,
+        ready: false,
+        reason: 'no-active-session',
+        url: '',
+        sessionId: null,
+        authKind: null,
+      };
+    }
+    const page = session.page;
+    const url = page.url();
+    if (isBlankOrInternalUrl(url)) {
+      return {
+        checked: false,
+        ready: false,
+        reason: 'blank-page',
+        url,
+        sessionId: session.sessionId,
+        authKind: null,
+      };
+    }
+    try {
+      if (await withTimeout(isPageOnCloudflareChallenge(page), 3000, 'readiness cloudflare check')) {
+        return {
+          checked: true,
+          ready: false,
+          reason: 'cloudflare_challenge',
+          url,
+          sessionId: session.sessionId,
+          authKind: 'captcha',
+        };
+      }
+      const authOutcome = await scanPageAuth(page, profile, {
+        pauseOnCloudflareChallenge: false,
+        timeoutMs: 4000,
+      });
+      if (authOutcome.authState.required) {
+        return {
+          checked: true,
+          ready: false,
+          reason: authOutcome.authState.kind === 'captcha' ? 'captcha_required' : 'login_required',
+          url,
+          sessionId: session.sessionId,
+          authKind: authOutcome.authState.kind,
+        };
+      }
+      const useShadow = profile.shadow !== false;
+      const deadline = Date.now() + 4000;
+      const primaryFrame = await this.resolveTargetFrame(
+        page,
+        profile,
+        Math.max(100, Math.min(2000, deadline - Date.now())),
+      );
+      let found = false;
+      let lastReason = 'No visible input element found';
+      try {
+        const res = await withTimeout(
+          primaryFrame.evaluate(PROBE_INPUT_READY_FN, {
+            selectors: profile.input,
+            genericSelectors: GENERIC_INPUT_FALLBACKS,
+            useShadow,
+          }),
+          Math.max(100, Math.min(2000, deadline - Date.now())),
+          'readiness input probe',
+        );
+        if (res.found) {
+          found = true;
+        } else if (res.reason) {
+          lastReason = res.reason;
+        }
+      } catch {
+        // Check alternate frames below
+      }
+      if (!found) {
+        const altCandidates = page.frames().filter((f) => f !== primaryFrame && !f.isDetached());
+        for (let i = 0; i < altCandidates.length; i += 1) {
+          const rem = deadline - Date.now();
+          if (rem <= 0) break;
+          const sliceMs = Math.max(100, Math.floor(rem / Math.max(1, altCandidates.length - i)));
+          try {
+            const altRes = await withTimeout(
+              altCandidates[i]!.evaluate(PROBE_INPUT_READY_FN, {
+                selectors: profile.input,
+                genericSelectors: GENERIC_INPUT_FALLBACKS,
+                useShadow,
+              }),
+              sliceMs,
+              'readiness alt frame input probe',
+            );
+            if (altRes.found) {
+              found = true;
+              break;
+            }
+          } catch {
+            // Cross-origin, detached, or timed out; skip safely
+          }
+        }
+      }
+      if (found) {
+        return {
+          checked: true,
+          ready: true,
+          reason: 'ready',
+          url,
+          sessionId: session.sessionId,
+          authKind: null,
+        };
+      }
+      return {
+        checked: true,
+        ready: false,
+        reason: `Could not find prompt input on page (${lastReason})`,
+        url,
+        sessionId: session.sessionId,
+        authKind: null,
+      };
+    } catch (err) {
+      return {
+        checked: true,
+        ready: false,
+        reason: sanitizeKeepAliveError(err),
+        url,
+        sessionId: session.sessionId,
+        authKind: null,
+      };
+    }
+  }
+
+  /**
+   * Fetches cookie names and expiry timestamps via CDP Network.getCookies.
+   * NEVER reads, returns, or logs cookie values.
+   */
+  async getCookiesForUrl(url: string, sessionId?: string | null): Promise<SafeCookieExpiry[]> {
+    if (!this.isRunning(sessionId)) return [];
+    let session: InternalSession | null;
+    try {
+      session = this.resolveSession(sessionId);
+    } catch {
+      return [];
+    }
+    if (!session || session.page.isClosed()) return [];
+    const targetUrl = (url || session.page.url() || '').trim();
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return [];
+    const ctx = session.page.context();
+    if (!ctx || typeof ctx.newCDPSession !== 'function') return [];
+    let cdp: Awaited<ReturnType<BrowserContext['newCDPSession']>> | null = null;
+    try {
+      cdp = await withTimeout(ctx.newCDPSession(session.page), 3000, 'CDP cookie session open');
+      const result = (await withTimeout(
+        cdp.send('Network.getCookies', { urls: [targetUrl] }),
+        3000,
+        'CDP Network.getCookies',
+      )) as { cookies?: ReadonlyArray<{ name?: unknown; expires?: unknown; session?: unknown }> } | null;
+      return extractSafeCookies(Array.isArray(result?.cookies) ? result.cookies : []);
+    } catch {
+      return [];
+    } finally {
+      if (cdp) {
+        void Promise.resolve()
+          .then(() => cdp!.detach())
+          .catch(() => {});
+      }
+    }
   }
 
   async sendPromptAndWait(
@@ -3142,7 +3356,13 @@ export class BrowserController {
     onPhase?: (phase: BridgePhase, message: string) => void,
     sessionId?: string | null,
     onPartialText?: (text: string) => void,
-    opts?: { presubmitDeadline?: number; presubmitTimeoutMs?: number; replyStartTimeoutMs?: number; signal?: AbortSignal },
+    opts?: {
+      presubmitDeadline?: number;
+      presubmitTimeoutMs?: number;
+      replyStartTimeoutMs?: number;
+      signal?: AbortSignal;
+      onProgressText?: (text: string) => void;
+    },
   ): Promise<string> {
     let submitted = false;
     const signal = opts?.signal;
@@ -3313,6 +3533,7 @@ export class BrowserController {
           const snapshot = await boundedPresubmit('capturing reply baseline', () =>
             frame.evaluate(TAKE_SNAPSHOT_FN, {
               responseSelectors: profile.response,
+              progressSelectors: profile.progressSelectors ?? [],
               ignoreSelectors: profile.ignore,
               useShadow,
               completionSelectors: profile.completionSelectors ?? [],
@@ -3536,6 +3757,7 @@ export class BrowserController {
           let lastText = '';
           let currentText = '';
           let lastSource = 'none';
+          let lastSourceIsGeneric = true;
           let lastChangeAt = 0;
           let lastMutationSeq = -1;
           let sawLoadingUI = false;
@@ -3543,6 +3765,8 @@ export class BrowserController {
           let lastPollWasProgress = false;
           let enteredStreaming = false;
           let loggedProgress = false;
+          let lastProgressText = '';
+          let loggedProgressText = false;
 
           while (true) {
             assertNotAborted();
@@ -3583,6 +3807,7 @@ export class BrowserController {
               polled = await withTimeoutAndAbort(
                 frame.evaluate(POLL_REPLY_FN, {
                   responseSelectors: profile.response,
+                  progressSelectors: profile.progressSelectors ?? [],
                   streamingSelectors: profile.streamingIndicator,
                   ignoreSelectors: profile.ignore,
                   useShadow,
@@ -3611,7 +3836,8 @@ export class BrowserController {
               continue;
             }
 
-            if (polled.text || polled.loading || polled.progress) {
+            const polledProgressText = typeof polled.progressText === 'string' ? polled.progressText.trim() : '';
+            if (polled.text || polled.loading || polled.progress || polledProgressText) {
               if (!replyStarted) {
                 this.logger.debug('Reply started', {
                   profile: profile.name,
@@ -3630,6 +3856,24 @@ export class BrowserController {
               sawLoadingUI = true;
             }
             lastPollWasProgress = polled.progress;
+
+            if (!enteredStreaming && !polled.text && polledProgressText && polledProgressText !== lastProgressText) {
+              lastProgressText = polledProgressText;
+              if (!loggedProgressText) {
+                loggedProgressText = true;
+                this.logger.debug('Live progress text detected', {
+                  profile: profile.name,
+                  progressSource: polled.progressSource || 'none',
+                  length: polledProgressText.length,
+                  sessionId: session.sessionId,
+                });
+              }
+              try {
+                opts?.onProgressText?.(polledProgressText);
+              } catch {
+                // Ignore progress callback errors so reply extraction stays reliable
+              }
+            }
 
             if (polled.progress) {
               if (!loggedProgress) {
@@ -3656,14 +3900,29 @@ export class BrowserController {
               currentText = '';
               lastChangeAt = 0;
               lastSource = 'none';
+              lastSourceIsGeneric = true;
               lastMutationSeq = polled.mutationSeq;
               continue;
             }
 
+            const polledIsGeneric =
+              typeof polled.isGenericSource === 'boolean'
+                ? polled.isGenericSource
+                : !polled.source ||
+                  polled.source === 'none' ||
+                  polled.source === 'generic-diff' ||
+                  /\[aria-live\b|\[role=["']?(?:log|region|main|feed|list|status)["']?\]/i.test(polled.source);
+            if (lastText && !lastSourceIsGeneric && polledIsGeneric) {
+              // Never downgrade a reply captured from a specific selector to a generic/live-region source.
+              continue;
+            }
+
             currentText = polled.text;
-            if (polled.text !== lastText) {
+            const upgradedFromGeneric = Boolean(lastText && lastSourceIsGeneric && !polledIsGeneric);
+            if (polled.text !== lastText || upgradedFromGeneric) {
               lastText = polled.text;
               lastSource = polled.source;
+              lastSourceIsGeneric = polledIsGeneric;
               lastChangeAt = Date.now();
               lastMutationSeq = polled.mutationSeq;
               if (!enteredStreaming) {
@@ -3744,6 +4003,98 @@ export class BrowserController {
       },
       { allowRetry: () => !submitted && !signal?.aborted },
     );
+  }
+
+  async gracefulRestartChromeCdp(opts?: {
+    shouldAbort?: () => boolean;
+    probeCdpVersion?: typeof probeCdpVersion;
+    closeWaitTimeoutMs?: number;
+    pollMs?: number;
+  }): Promise<ChromeIdleRestartResult> {
+    if (!usesManagedChromeCdp(this.config.browserMode)) {
+      return { restarted: false, reason: 'not-managed-chrome-cdp' };
+    }
+    if (this.startingPromise) {
+      return { restarted: false, reason: 'starting' };
+    }
+    if (this.hasAnyBusySession() || opts?.shouldAbort?.()) {
+      return { restarted: false, reason: 'busy' };
+    }
+    if (!this.browser || !this.isBrowserConnected()) {
+      return { restarted: false, reason: 'not-connected' };
+    }
+
+    const active = this.activeSessionId ? this.sessions.get(this.activeSessionId) : null;
+    const rawCandidateUrl =
+      active && !active.page.isClosed() && !isBlankOrInternalUrl(active.page.url())
+        ? active.page.url()
+        : active?.requestedUrl || this.lastActiveUrlBeforeDisconnect || '';
+    const previousActiveUrl = tryNormalizeRestorableUrl(rawCandidateUrl);
+
+    if (this.hasAnyBusySession() || opts?.shouldAbort?.()) {
+      return { restarted: false, reason: 'busy' };
+    }
+
+    const maybeNewCdp = (this.browser as unknown as {
+      newBrowserCDPSession?: () => Promise<{ send(method: string): Promise<unknown>; detach(): Promise<void> }>;
+    }).newBrowserCDPSession;
+    if (typeof maybeNewCdp !== 'function') {
+      return { restarted: false, reason: 'cdp-session-unavailable' };
+    }
+
+    const cdp = await withTimeout(maybeNewCdp.call(this.browser), this.cdpLivenessTimeoutMs, 'CDP session open');
+    try {
+      await withTimeout(cdp.send('Browser.close'), this.cdpLivenessTimeoutMs, 'CDP Browser.close');
+    } catch (err) {
+      if (!isCdpDisconnectError(err)) {
+        void Promise.resolve()
+          .then(() => cdp.detach())
+          .catch(() => {});
+        return { restarted: false, reason: 'close-failed' };
+      }
+    } finally {
+      void Promise.resolve()
+        .then(() => cdp.detach())
+        .catch(() => {});
+    }
+
+    this.resetCdpConnection(this.connectionGen, 'idle-restart');
+
+    const safeUrl = validateCdpUrl(this.config.cdpUrl);
+    const versionUrl = cdpJsonVersionUrl(safeUrl);
+    const probeFn = opts?.probeCdpVersion ?? probeCdpVersion;
+    const closeWaitTimeoutMs = opts?.closeWaitTimeoutMs ?? 10_000;
+    const pollMs = opts?.pollMs ?? 250;
+    const deadline = Date.now() + closeWaitTimeoutMs;
+
+    let exited = false;
+    while (Date.now() < deadline) {
+      if (!(await probeFn(versionUrl))) {
+        exited = true;
+        break;
+      }
+      await sleep(pollMs);
+    }
+
+    if (!exited) {
+      this.logger.warn('Chrome did not exit after Browser.close; aborting idle restart');
+      await this.ensureContextStarted('reconnect').catch(() => {});
+      return { restarted: false, reason: 'close-timeout' };
+    }
+
+    await this.ensureContextStarted('reconnect');
+
+    if (previousActiveUrl && this.sessions.size === 0) {
+      try {
+        await this.openOrSwitchSession(previousActiveUrl, { activate: true });
+      } catch (err) {
+        this.logger.warn('Idle restart completed but restoring previous tab failed', {
+          error: sanitizeKeepAliveError(err),
+        });
+      }
+    }
+
+    return { restarted: true, restoredUrl: previousActiveUrl || null };
   }
 
   async close(): Promise<void> {
