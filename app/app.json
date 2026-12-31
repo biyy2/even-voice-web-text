@@ -1,8 +1,8 @@
 {
   "package_id": "com.biyy2.evenvoicewebtext",
   "edition": "202601",
-  "name": "Voice Web Text",
-  "version": "0.2.10",
+  "name": "G2 WebChat Bridge",
+  "version": "0.2.11",
   "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [

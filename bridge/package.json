@@ -1,5 +1,5 @@
 {
-  "name": "even-voice-web-text-bridge",
+  "name": "g2-webchat-bridge-server",
   "version": "0.1.0",
   "private": true,
   "type": "module",

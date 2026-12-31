@@ -9,7 +9,7 @@ const appDir = path.join(rootDir, 'app');
 const envPath = path.join(rootDir, '.env');
 const baseManifestPath = path.join(appDir, 'app.json');
 const localManifestPath = path.join(appDir, 'app.local.json');
-const outputPath = path.join(rootDir, 'even-voice-web-text.ehpk');
+const outputPath = path.join(rootDir, 'g2-webchat-bridge.ehpk');
 
 function parseDotEnv(filePath) {
   const out = {};
@@ -97,7 +97,7 @@ if (fs.existsSync(outputPath)) {
 }
 
 console.log(`[pack] Packing ${manifestFile} -> ${outputPath}`);
-runCommand('npx', ['evenhub', 'pack', manifestFile, 'dist', '-o', '../even-voice-web-text.ehpk', '--sdk-ver', '0.0.16'], appDir);
+runCommand('npx', ['evenhub', 'pack', manifestFile, 'dist', '-o', '../g2-webchat-bridge.ehpk', '--sdk-ver', '0.0.16'], appDir);
 
 if (!fs.existsSync(outputPath)) {
   console.error('[pack] Error: output .ehpk was not created');

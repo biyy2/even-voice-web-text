@@ -1,6 +1,8 @@
-# even-voice-web-text
+# G2 WebChat Bridge
 
-Open-source, cross-platform (Windows / macOS / Linux), MIT-licensed bridge and Even G2 smart-glasses app (`app/app.json` v0.2.0).
+Open-source, cross-platform (Windows / macOS / Linux), MIT-licensed bridge and Even G2 smart-glasses app (`app/app.json` v0.2.11).
+
+Repository: https://github.com/biyy2/g2-webchat-bridge (formerly `even-voice-web-text`).
 
 **Voice in on Even G2 glasses → local Whisper or optional cloud STT → prompt typed into any website open in the PC bridge browser → live streaming reply hooked from the DOM → cleaned, paginated text shown on the G2 HUD (576×288).**
 
@@ -298,16 +300,16 @@ npm test
 # Scan files for accidental secrets or personal info
 npm run scan
 
-# Build app and package into even-voice-web-text.ehpk
+# Build app and package into g2-webchat-bridge.ehpk
 npm run pack
 ```
 
 ### Private Testing on Even G2
 
 1. Configure `BRIDGE_ORIGINS` in `.env` (if needed for your WebView origin whitelist).
-2. Run `npm run pack` to generate `even-voice-web-text.ehpk` in the repository root.
-3. Sideload / upload `even-voice-web-text.ehpk` through Even Hub **Private Testing** (do not commit `.ehpk` files; they are gitignored).
-4. Start the bridge on your PC, open **Voice Web Text** in the Even Realities App, scan the pairing QR code (or paste the URL + token manually), and tap the glasses to talk.
+2. Run `npm run pack` to generate `g2-webchat-bridge.ehpk` in the repository root.
+3. Sideload / upload `g2-webchat-bridge.ehpk` through Even Hub **Private Testing** (do not commit `.ehpk` files; they are gitignored).
+4. Start the bridge on your PC, open **G2 WebChat Bridge** in the Even Realities App, scan the pairing QR code (or paste the URL + token manually), and tap the glasses to talk.
 
 ## Disclaimer / Site compatibility
 
